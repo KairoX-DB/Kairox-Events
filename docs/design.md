@@ -60,4 +60,4 @@ stay hidden, also when the retention was made longer in between.
 ## Not included
 
 Writing over gRPC, reading from Kafka, and alarm records with a list of active
-alarms (KairoX issue 90).
+alarms (issue 3).

@@ -1,0 +1,68 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.c.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 2 }
+      # A change to only the documents builds nothing.
+      - id: c
+        run: |
+          if [ '${{ github.event_name }}' != workflow_dispatch ] && files=$(git diff --name-only HEAD^ HEAD 2>/dev/null) \
+            && ! grep -qvE '^(docs/|README\.md$|LICENSE$)' <<< "$files"; then
+            echo code=false >> "$GITHUB_OUTPUT"
+          else
+            echo code=true >> "$GITHUB_OUTPUT"
+          fi
+
+  rust:
+    name: Rust (fmt, clippy, tests on Cassandra, kill test)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker run -d --name cassandra -p 127.0.0.1:9042:9042 -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:5.0
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked
+      - run: cargo test --locked --no-run
+      - name: Wait for Cassandra
+        run: timeout 180 sh -c 'until docker exec cassandra cqlsh -e "SELECT key FROM system.local" >/dev/null 2>&1; do sleep 2; done'
+      - run: cargo test --locked
+        env: { KAIROX_EVENTS_TEST_CASSANDRA: "127.0.0.1:9042" }
+      - run: cargo build --locked && python3 scripts/kill-test.py target/debug/kairox-events cassandra
+
+  # After a merge only: a release build takes several minutes.
+  image:
+    name: Container image
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t kairox-events:ci .
+      - name: It starts and answers without Cassandra
+        run: |
+          docker run -d --name events -e KAIROX_EVENTS_TOKEN=$(openssl rand -hex 24) kairox-events:ci
+          timeout 60 sh -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" events)" = healthy ]; do sleep 1; done' \
+            || { docker logs events; exit 1; }

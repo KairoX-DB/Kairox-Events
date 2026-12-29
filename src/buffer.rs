@@ -164,11 +164,8 @@ impl Saver {
                 }
             };
             let Some(last) = records.last().map(|r| r.0) else {
-                if self.progress.borrow().down && self.store.check().await.is_ok() {
-                    // Handled like a failed write below: it may have lost some.
-                    reader = self.rewind();
-                    continue;
-                }
+                // Everything is written: senders can wait for Cassandra again.
+                self.progress.send_if_modified(|p| std::mem::replace(&mut p.down, false));
                 let _ = tokio::time::timeout(Duration::from_secs(1), head.changed()).await;
                 continue;
             };

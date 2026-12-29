@@ -380,6 +380,22 @@ async fn gives_up_on_events_that_never_appear() {
     until("it gives up", || saver.all_checked()).await;
 }
 
+/// A log of more than one read is written again once, not for ever.
+#[tokio::test]
+async fn a_large_backlog_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Flaky::default());
+    s.down.store(true, SeqCst);
+    let saver = Saver::start_with(s.clone(), dir.path(), 64 << 20, Duration::from_millis(600)).unwrap();
+    for i in 0..15 {
+        let e = |j: i64| ev("s", json!({"time": T + i * 100 + j, "message": "x".repeat(1000)}), 1);
+        assert_eq!(saver.save((0..100).map(e).collect()).await, Ok(Saved::Waiting));
+    }
+    s.down.store(false, SeqCst);
+    until("everything is checked", || saver.all_checked()).await;
+    assert_eq!(saver.save(vec![ev("s", json!({"time": T}), 1)]).await, Ok(Saved::Stored));
+}
+
 /// Events still waiting when the process stops are written by the next one.
 #[tokio::test]
 async fn waiting_events_survive_a_restart() {

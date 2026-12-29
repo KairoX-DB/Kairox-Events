@@ -37,7 +37,8 @@ def wait(what, ok, seconds=180):
         except OSError:
             pass
         time.sleep(0.2)
-    sys.exit(f"timed out: {what}, see {data}/log")
+    print("\n".join(l[:300] for l in open(data + "/log").read().splitlines() if "kairox_events" in l)[-4000:])
+    sys.exit(f"timed out: {what}, status {call('GET', '/status')[1]}")
 
 
 def read(stream, start, **extra):

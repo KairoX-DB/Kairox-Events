@@ -100,7 +100,8 @@ impl Cassandra {
         let c = &self.cfg;
         let mut policy = DefaultPolicy::builder();
         if let Some(dc) = &c.datacenter {
-            policy = policy.prefer_datacenter(dc.clone());
+            // The others are used too: a name Cassandra does not have must not stop everything.
+            policy = policy.prefer_datacenter(dc.clone()).permit_dc_failover(true);
         }
         let profile = ExecutionProfile::builder()
             .load_balancing_policy(policy.build())

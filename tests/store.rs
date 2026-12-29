@@ -281,6 +281,9 @@ async fn old_events_go(s: Arc<dyn Store>) {
 struct Flaky {
     inner: Memory,
     down: AtomicBool,
+    /// Confirm writes without keeping them, as a Cassandra does that is
+    /// killed before its commit log is on disk.
+    forgetful: AtomicBool,
 }
 
 impl Flaky {
@@ -293,6 +296,9 @@ impl Flaky {
 impl Store for Flaky {
     async fn write(&self, events: Vec<Event>) -> Result<()> {
         self.up()?;
+        if self.forgetful.load(SeqCst) {
+            return Ok(());
+        }
         self.inner.write(events).await
     }
     async fn slots(&self, s: &str, from: i64, to: i64) -> Result<Vec<i64>> {
@@ -342,6 +348,36 @@ async fn events_wait_on_disk_while_cassandra_is_down() {
     let p = find(&*s, json!({"filter": {"streams": ["s"], "from": T, "to": T + 9}, "order": "oldest_first"})).await;
     assert_eq!(ids(&p), ["1", "2"]);
     assert_eq!(saver.save(e(3)).await, Ok(Saved::Stored));
+}
+
+/// Events that Cassandra confirmed and then lost are written again, whether
+/// or not the add-on noticed that Cassandra was away.
+#[tokio::test]
+async fn confirmed_and_lost_events_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Flaky::default());
+    let saver = Saver::start_with(s.clone(), dir.path(), 64 << 20, Duration::from_millis(600)).unwrap();
+    let e = |i: i64| vec![ev("s", json!({"time": T + i, "id": format!("{i}"), "source": "P"}), 1)];
+    assert_eq!(saver.save(e(1)).await, Ok(Saved::Stored));
+    s.forgetful.store(true, SeqCst);
+    assert_eq!(saver.save(e(2)).await, Ok(Saved::Stored));
+    s.forgetful.store(false, SeqCst);
+    assert_eq!(saver.save(e(3)).await, Ok(Saved::Stored));
+    assert!(!saver.all_checked());
+    until("everything is checked", || saver.all_checked()).await;
+    let p = find(&*s, json!({"filter": {"streams": ["s"], "from": T, "to": T + 9}, "order": "oldest_first"})).await;
+    assert_eq!(ids(&p), ["1", "2", "3"]);
+}
+
+/// An event that never appears (its day was deleted) doesn't stay forever.
+#[tokio::test]
+async fn gives_up_on_events_that_never_appear() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Flaky::default());
+    s.forgetful.store(true, SeqCst);
+    let saver = Saver::start_with(s, dir.path(), 64 << 20, Duration::from_millis(120)).unwrap();
+    assert_eq!(saver.save(vec![ev("s", json!({"time": T, "id": "1"}), 1)]).await, Ok(Saved::Stored));
+    until("it gives up", || saver.all_checked()).await;
 }
 
 /// Events still waiting when the process stops are written by the next one.

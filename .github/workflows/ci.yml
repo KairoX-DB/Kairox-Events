@@ -33,7 +33,7 @@ jobs:
           fi
 
   rust:
-    name: Rust (fmt, clippy, tests on Cassandra, kill test)
+    name: Rust (fmt, clippy, tests on Cassandra, kill tests)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -50,7 +50,9 @@ jobs:
         run: timeout 180 sh -c 'until docker exec cassandra cqlsh -e "SELECT key FROM system.local" >/dev/null 2>&1; do sleep 2; done'
       - run: cargo test --locked
         env: { KAIROX_EVENTS_TEST_CASSANDRA: "127.0.0.1:9042" }
-      - run: cargo build --locked && python3 scripts/kill-test.py target/debug/kairox-events cassandra
+      - run: cargo build --locked
+      - run: python3 scripts/kill-test.py target/debug/kairox-events cassandra
+      - run: python3 scripts/confirmed-loss-test.py target/debug/kairox-events cassandra
 
   # After a merge only: a release build takes several minutes.
   image:
@@ -61,8 +63,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t kairox-events:ci .
-      - name: It starts and answers without Cassandra
-        run: |
-          docker run -d --name events -e KAIROX_EVENTS_TOKEN=$(openssl rand -hex 24) kairox-events:ci
-          timeout 60 sh -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" events)" = healthy ]; do sleep 1; done' \
-            || { docker logs events; exit 1; }
+      - run: scripts/check-image.sh kairox-events:ci

@@ -41,8 +41,8 @@ Environment variables. Those marked * can also be read from a file, with
 | `KAIROX_EVENTS_KEYSPACE` | `kairox` | KairoX's data keyspace. KairoX creates it |
 | `KAIROX_EVENTS_DATACENTER` | | Cassandra datacenter to prefer |
 | `KAIROX_EVENTS_CASSANDRA_USER`, `KAIROX_EVENTS_CASSANDRA_PASSWORD` * | | |
-| `KAIROX_EVENTS_DATA` | `/data` | Holds the disk buffer |
-| `KAIROX_EVENTS_BUFFER_MB` | `2048` | Most disk space for events waiting for Cassandra |
+| `KAIROX_EVENTS_DATA` | `/data` | Holds the log of new events |
+| `KAIROX_EVENTS_BUFFER_MB` | `2048` | Most disk space for that log. It holds the last 30 to 40 seconds of events, and more while Cassandra is down |
 
 Encrypted connections to Cassandra are not supported yet.
 
@@ -53,6 +53,16 @@ cargo test                                  # without Cassandra
 docker run -d --name cassandra -p 127.0.0.1:9042:9042 cassandra:5.0
 KAIROX_EVENTS_TEST_CASSANDRA=127.0.0.1:9042 cargo test
 
-# Kills Cassandra and the add-on while events are pushed, about a minute.
-cargo build && scripts/kill-test.py target/debug/kairox-events cassandra
+# These kill Cassandra and the add-on while events are pushed, then look for
+# every event. About two minutes each.
+cargo build
+scripts/kill-test.py target/debug/kairox-events cassandra
+scripts/confirmed-loss-test.py target/debug/kairox-events cassandra
 ```
+
+## Releases
+
+Publishing a GitHub Release with a tag such as `v0.1.0` builds the container
+image for Intel/AMD and ARM servers, tests that it starts, and pushes it to
+`ghcr.io/kairox-db/kairox-events`. The release also gets the image as files,
+for servers without internet: `docker load -i <file>`.

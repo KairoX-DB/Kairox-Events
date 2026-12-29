@@ -8,7 +8,8 @@
 use crate::event::Event;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use std::collections::{BTreeMap, BTreeSet};
+use futures::{StreamExt, TryStreamExt};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Width of a slot in microseconds (10 minutes).
@@ -81,6 +82,73 @@ pub trait Store: Send + Sync {
 
     /// Is the store reachable?
     async fn check(&self) -> Result<()>;
+
+    /// The store may have lost writes it confirmed: trust nothing
+    /// remembered about what is in it.
+    fn forget(&self) {}
+
+    /// Which of these (time, id) this partition does not hold.
+    async fn absent(&self, p: Partition, mut want: HashSet<(i64, String)>) -> Result<Vec<(String, i64, String)>> {
+        let from = want.iter().map(|w| w.0).min().unwrap_or_default();
+        let to = want.iter().map(|w| w.0).max().unwrap_or_default();
+        let mut found = self.read(&p, from, to, false).await?;
+        while let Some(e) = found.try_next().await? {
+            want.remove(&(e.time, e.id));
+        }
+        let (Partition::Slot { stream, .. } | Partition::Source { stream, .. }) = p;
+        Ok(want.into_iter().map(|(time, id)| (stream.clone(), time, id)).collect())
+    }
+
+    /// Which of these events a search would not find: absent from one of
+    /// the two copies, or from the index. Events past their stream's
+    /// retention are not missed.
+    async fn missing(&self, events: &[Event]) -> Result<Vec<Event>> {
+        let today = day_of(crate::event::now_micros());
+        let streams: HashMap<String, Option<u32>> =
+            self.streams().await?.into_iter().map(|s| (s.name, s.retention_days)).collect();
+        let expired = |e: &Event| match streams.get(&e.stream) {
+            Some(Some(keep)) => day_of(e.time) < today - i64::from(*keep),
+            _ => false,
+        };
+        let mut spans: HashMap<&str, (i64, i64)> = HashMap::new();
+        let mut parts: BTreeMap<Partition, Vec<&Event>> = BTreeMap::new();
+        for e in events.iter().filter(|e| !expired(e)) {
+            let slot = slot_of(e.time);
+            let s = spans.entry(&e.stream).or_insert((slot, slot));
+            *s = (s.0.min(slot), s.1.max(slot));
+            for p in partitions(e) {
+                parts.entry(p).or_default().push(e);
+            }
+        }
+        let mut indexed: HashSet<(&str, i64)> = HashSet::new();
+        for (stream, (from, to)) in &spans {
+            if streams.contains_key(*stream) {
+                indexed.extend(self.slots(stream, *from, *to).await?.into_iter().map(|s| (*stream, s)));
+            }
+        }
+        let mut reads = Vec::with_capacity(parts.len());
+        for (p, list) in parts {
+            reads.push(self.absent(p, list.into_iter().map(|e| (e.time, e.id.clone())).collect()));
+        }
+        let gone: Vec<Vec<(String, i64, String)>> =
+            futures::stream::iter(reads).buffer_unordered(16).try_collect().await?;
+        let gone: HashSet<_> = gone.into_iter().flatten().collect();
+        let lost = |e: &&Event| {
+            !expired(e)
+                && (gone.contains(&(e.stream.clone(), e.time, e.id.clone()))
+                    || !indexed.contains(&(e.stream.as_str(), slot_of(e.time))))
+        };
+        Ok(events.iter().filter(lost).cloned().collect())
+    }
+}
+
+/// Where an event is kept.
+fn partitions(e: &Event) -> Vec<Partition> {
+    let mut v = vec![Partition::Slot { stream: e.stream.clone(), slot: slot_of(e.time) }];
+    if !e.body.source.is_empty() {
+        v.push(Partition::Source { stream: e.stream.clone(), source: e.body.source.clone(), day: day_of(e.time) });
+    }
+    v
 }
 
 type Rows = BTreeMap<Partition, BTreeMap<(i64, String), Event>>;
@@ -98,12 +166,8 @@ impl Store for Memory {
         let mut streams = self.streams.lock().unwrap();
         for e in events {
             streams.entry(e.stream.clone()).or_default();
-            let mut put = |p: Partition| {
+            for p in partitions(&e) {
                 rows.entry(p).or_default().entry((e.time, e.id.clone())).or_insert_with(|| e.clone());
-            };
-            put(Partition::Slot { stream: e.stream.clone(), slot: slot_of(e.time) });
-            if !e.body.source.is_empty() {
-                put(Partition::Source { stream: e.stream.clone(), source: e.body.source.clone(), day: day_of(e.time) });
             }
         }
         Ok(())

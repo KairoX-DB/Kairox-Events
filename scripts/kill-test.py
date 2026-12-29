@@ -42,7 +42,7 @@ def start():
 
 cql(f"CREATE KEYSPACE IF NOT EXISTS {KS} WITH replication = {{'class':'NetworkTopologyStrategy','replication_factor':1}}")
 proc = start()
-saved, on_disk, retries, slowest = set(), 0, 0, 0.0
+saved, told, on_disk, retries, slowest = set(), {}, 0, 0, 0.0
 t0 = time.time()
 marks = []
 
@@ -80,20 +80,24 @@ while n < RATE * SECONDS:
         if code in (200, 202):
             on_disk += BATCH if code == 202 else 0
             saved.update(e["id"] for e in batch)
+            told.update((e["id"], (code, round(time.time() - t0, 2))) for e in batch)
             break
         retries += 1
         time.sleep(0.2)
     n += BATCH
 th.join()
 
-for _ in range(120):
-    code, s = call("GET", "/status")
-    if s["cassandra"] and s["waiting"] == 0:
-        break
-    time.sleep(1)
-else:
-    sys.exit(f"events still waiting: {s}")
-marks.append(("disk buffer empty", time.time() - t0))
+# "waiting" is 0 once Cassandra has taken everything, "all_checked" once every
+# event was seen in Cassandra after its commit log must be on disk.
+for field, done, what in [("waiting", 0, "Cassandra has every event"), ("all_checked", True, "every event checked")]:
+    for _ in range(120):
+        code, s = call("GET", "/status")
+        if s["cassandra"] and s[field] == done:
+            break
+        time.sleep(1)
+    else:
+        sys.exit(f"not finished: {s}, see {data}/log")
+    marks.append((what, time.time() - t0))
 
 for name, extra in [("by time", {}), ("by source", {"sources": [f"P{i}" for i in range(20)]})]:
     got, after = [], None
@@ -108,6 +112,9 @@ for name, extra in [("by time", {}), ("by source", {"sources": [f"P{i}" for i in
     print(f"{name}: {len(got)} read, {len(saved - set(got))} missing, {len(got) - len(set(got))} double")
     ok = set(got) == saved and len(got) == len(saved)
     if not ok:
+        for i in sorted(saved - set(got))[:20]:
+            print(f"  missing {i}: answered {told[i][0]} at {told[i][1]} s")
+        print("\n".join(f"  {at:5.1f} s  {what}" for what, at in marks))
         sys.exit("FAILED, see " + data + "/log")
 proc.terminate()
 print(f"{len(saved)} events saved, {on_disk} of them first on disk, {retries} retries, slowest answer {slowest:.1f} s")

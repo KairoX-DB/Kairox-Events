@@ -317,6 +317,10 @@ impl Store for Cassandra {
         Ok(())
     }
 
+    fn forget(&self) {
+        self.indexed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     async fn check(&self) -> Result<()> {
         let c = self.conn().await?;
         c.session.execute_unpaged(&c.ping, &[]).await.map_err(down)?;

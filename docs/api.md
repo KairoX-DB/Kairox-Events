@@ -44,8 +44,8 @@ so nothing is dropped silently. One request holds at most 10,000 events and
 
 | Answer | Meaning | What the sender does |
 |---|---|---|
-| 200 `{"saved": 1}` | Cassandra has the events | |
-| 202 `{"saved": 1, "waiting": true}` | On this server's disk until Cassandra is back | |
+| 200 `{"saved": 1}` | Saved, and a search finds them | |
+| 202 `{"saved": 1, "waiting": true}` | Saved on this server's disk, but Cassandra doesn't have them yet | |
 | 400 | At least one event is wrong. **None** was saved | Fix it |
 | 503 | Cassandra is down and the disk buffer is full | Send the same events again later |
 

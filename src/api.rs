@@ -210,6 +210,7 @@ async fn status(State(app): State<App>) -> Response {
         "cassandra": problem.is_none(),
         "problem": problem,
         "waiting": app.saver.waiting(),
+        "all_checked": app.saver.all_checked(),
     }))
     .into_response()
 }

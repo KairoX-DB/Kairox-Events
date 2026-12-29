@@ -10,7 +10,7 @@ timeout 60 sh -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" '"$nam
   || { docker logs "$name"; echo "not healthy"; exit 1; }
 url=http://$(docker port "$name" 8094)
 answer=$(curl -sS --noproxy 127.0.0.1 -w ' %{http_code}' -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-  -d '{"stream":"check","events":[{"time":1,"message":"hello"}]}' "$url/events")
+  -d '{"stream":"check","events":[{"time":"2026-01-01T00:00:00Z","message":"hello"}]}' "$url/events")
 [ "$answer" = '{"saved":1,"waiting":true} 202' ] || { docker logs "$name"; echo "unexpected answer: $answer"; exit 1; }
 status=$(curl -sS --noproxy 127.0.0.1 -H "Authorization: Bearer $token" "$url/status")
 echo "$status"

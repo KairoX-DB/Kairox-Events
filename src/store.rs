@@ -5,6 +5,7 @@
 //! by stream and 10 minutes, and by source and day. An index says which 10
 //! minutes hold anything, so a quiet month costs one read, not 4,320.
 
+use crate::alarm::{Current, partition_of};
 use crate::event::Event;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -80,6 +81,19 @@ pub trait Store: Send + Sync {
     /// the slots' index entries.
     async fn delete(&self, stream: &str, day: i64, slots: &[i64], sources: &BTreeSet<String>) -> Result<()>;
 
+    /// The present state of every alarm of a stream that has one.
+    async fn alarms(&self, stream: &str) -> Result<Vec<Current>>;
+
+    /// The present state of one alarm; without fields when there is none.
+    async fn alarm(&self, stream: &str, alarm: &str, branch: &str) -> Result<Current>;
+
+    /// Work these alarm steps into the present state. [`Store::write`] does
+    /// it too.
+    async fn write_alarms(&self, steps: &[Event]) -> Result<()>;
+
+    /// Forget these states, unless they change again.
+    async fn delete_alarms(&self, stream: &str, alarms: &[Current]) -> Result<()>;
+
     /// Is the store reachable?
     async fn check(&self) -> Result<()>;
 
@@ -100,7 +114,7 @@ pub trait Store: Send + Sync {
     }
 
     /// Which of these events a search would not find: absent from one of
-    /// the two copies, or from the index. Events past their stream's
+    /// the copies, from the index, or from the alarm's present state. Events past their stream's
     /// retention are not missed.
     async fn missing(&self, events: &[Event]) -> Result<Vec<Event>> {
         let today = day_of(crate::event::now_micros());
@@ -132,7 +146,23 @@ pub trait Store: Send + Sync {
         }
         let gone: Vec<Vec<(String, i64, String)>> =
             futures::stream::iter(reads).buffer_unordered(16).try_collect().await?;
-        let gone: HashSet<_> = gone.into_iter().flatten().collect();
+        let mut gone: HashSet<_> = gone.into_iter().flatten().collect();
+        let mut steps: BTreeMap<(&str, &str, &str), Vec<&Event>> = BTreeMap::new();
+        for e in events.iter().filter(|e| !expired(e)) {
+            if let Some(a) = &e.body.alarm {
+                steps.entry((&e.stream, &a.alarm, &a.branch)).or_default().push(e);
+            }
+        }
+        let mut reads = Vec::with_capacity(steps.len());
+        for ((stream, alarm, branch), list) in steps {
+            reads.push(async move {
+                let now = self.alarm(stream, alarm, branch).await?;
+                let lost = list.into_iter().filter(|e| !now.holds(e));
+                Ok::<_, Error>(lost.map(|e| (e.stream.clone(), e.time, e.id.clone())).collect::<Vec<_>>())
+            });
+        }
+        let states: Vec<Vec<_>> = futures::stream::iter(reads).buffer_unordered(32).try_collect().await?;
+        gone.extend(states.into_iter().flatten());
         let lost = |e: &&Event| {
             !expired(e)
                 && (gone.contains(&(e.stream.clone(), e.time, e.id.clone()))
@@ -143,12 +173,18 @@ pub trait Store: Send + Sync {
 }
 
 /// Where an event is kept.
-fn partitions(e: &Event) -> Vec<Partition> {
+pub(crate) fn partitions(e: &Event) -> Vec<Partition> {
     let mut v = vec![Partition::Slot { stream: e.stream.clone(), slot: slot_of(e.time) }];
-    if !e.body.source.is_empty() {
-        v.push(Partition::Source { stream: e.stream.clone(), source: e.body.source.clone(), day: day_of(e.time) });
+    for source in sources(e) {
+        v.push(Partition::Source { stream: e.stream.clone(), source, day: day_of(e.time) });
     }
     v
+}
+
+/// The names an event is kept under: its source, and its alarm.
+pub(crate) fn sources(e: &Event) -> Vec<String> {
+    let source = Some(&e.body.source).filter(|s| !s.is_empty()).cloned();
+    source.into_iter().chain(partition_of(&e.body)).collect()
 }
 
 type Rows = BTreeMap<Partition, BTreeMap<(i64, String), Event>>;
@@ -157,11 +193,13 @@ type Rows = BTreeMap<Partition, BTreeMap<(i64, String), Event>>;
 pub struct Memory {
     rows: Mutex<Rows>,
     streams: Mutex<BTreeMap<String, Option<u32>>>,
+    alarms: Mutex<BTreeMap<(String, String, String), Current>>,
 }
 
 #[async_trait]
 impl Store for Memory {
     async fn write(&self, events: Vec<Event>) -> Result<()> {
+        self.write_alarms(&events).await?;
         let mut rows = self.rows.lock().unwrap();
         let mut streams = self.streams.lock().unwrap();
         for e in events {
@@ -217,6 +255,35 @@ impl Store for Memory {
         }
         for s in sources {
             rows.remove(&Partition::Source { stream: stream.into(), source: s.clone(), day });
+        }
+        Ok(())
+    }
+
+    async fn alarms(&self, stream: &str) -> Result<Vec<Current>> {
+        let a = self.alarms.lock().unwrap();
+        Ok(a.iter().filter(|(k, _)| k.0 == stream).map(|(_, c)| c.clone()).collect())
+    }
+
+    async fn alarm(&self, stream: &str, alarm: &str, branch: &str) -> Result<Current> {
+        let k = (stream.to_string(), alarm.to_string(), branch.to_string());
+        Ok(self.alarms.lock().unwrap().get(&k).cloned().unwrap_or_default())
+    }
+
+    async fn write_alarms(&self, steps: &[Event]) -> Result<()> {
+        let mut all = self.alarms.lock().unwrap();
+        for e in steps {
+            let Some(a) = &e.body.alarm else { continue };
+            let c = all.entry((e.stream.clone(), a.alarm.clone(), a.branch.clone())).or_default();
+            (c.alarm, c.branch) = (a.alarm.clone(), a.branch.clone());
+            c.apply(e);
+        }
+        Ok(())
+    }
+
+    async fn delete_alarms(&self, stream: &str, alarms: &[Current]) -> Result<()> {
+        let mut all = self.alarms.lock().unwrap();
+        for a in alarms {
+            all.remove(&(stream.to_string(), a.alarm.clone(), a.branch.clone()));
         }
         Ok(())
     }

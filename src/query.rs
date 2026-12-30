@@ -37,6 +37,11 @@ pub struct Filter {
     pub types: Vec<String>,
     pub users: Vec<String>,
     pub stations: Vec<String>,
+    /// Steps of these alarms.
+    pub alarms: Vec<String>,
+    /// Only steps of alarms.
+    #[serde(skip)]
+    pub alarm_steps: bool,
     pub severity_min: Option<u16>,
     pub severity_max: Option<u16>,
     /// Words anywhere in the message, ignoring case.
@@ -166,7 +171,15 @@ impl Plan {
         if f.streams.is_empty() {
             return Err("name at least one stream".into());
         }
-        for l in [&mut f.streams, &mut f.sources, &mut f.categories, &mut f.types, &mut f.users, &mut f.stations] {
+        for l in [
+            &mut f.streams,
+            &mut f.sources,
+            &mut f.categories,
+            &mut f.types,
+            &mut f.users,
+            &mut f.stations,
+            &mut f.alarms,
+        ] {
             if l.len() > MAX_LIST {
                 return Err(format!("a list may hold at most {MAX_LIST} entries"));
             }
@@ -192,7 +205,10 @@ impl Plan {
     fn matches(&self, e: &Event) -> bool {
         let (f, b) = (&self.f, &e.body);
         let any = |l: &Vec<String>, v: &String| l.is_empty() || l.binary_search(v).is_ok();
-        any(&f.sources, &b.source)
+        let alarm = b.alarm.as_ref();
+        (!f.alarm_steps || alarm.is_some())
+            && (f.alarms.is_empty() || alarm.is_some_and(|a| f.alarms.binary_search(&a.alarm).is_ok()))
+            && any(&f.sources, &b.source)
             && any(&f.categories, &b.category)
             && any(&f.types, &b.kind)
             && any(&f.users, &b.user)
@@ -205,9 +221,11 @@ impl Plan {
 
     /// The partitions to read, grouped by time, in reading order.
     async fn partitions(&self, store: &dyn Store) -> Result<Vec<Vec<Partition>>> {
-        let by_source = !self.f.sources.is_empty()
-            && !self.f.sources.iter().any(String::is_empty)
-            && self.f.sources.len() <= MAX_SOURCE_READS;
+        let names: Vec<String> = match self.f.alarms.is_empty() {
+            true => self.f.sources.clone(),
+            false => self.f.alarms.iter().map(|a| crate::alarm::partition(a)).collect(),
+        };
+        let by_source = !names.is_empty() && !names.iter().any(String::is_empty) && names.len() <= MAX_SOURCE_READS;
         let mut groups: BTreeMap<i64, Vec<Partition>> = BTreeMap::new();
         for stream in &self.f.streams {
             let slots = store.slots(stream, slot_of(self.from), slot_of(self.to)).await?;
@@ -216,7 +234,7 @@ impl Plan {
                 days.dedup();
                 for day in days {
                     let of = |s: &String| Partition::Source { stream: stream.clone(), source: s.clone(), day };
-                    groups.entry(day).or_default().extend(self.f.sources.iter().map(of));
+                    groups.entry(day).or_default().extend(names.iter().map(of));
                 }
             } else {
                 for slot in slots {

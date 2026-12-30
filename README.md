@@ -1,14 +1,14 @@
 # KairoX Events
 
 An optional add-on for [KairoX Historian](https://github.com/KairoX-DB/KairoX)
-that saves events, such as operator actions and system messages, and lets you
-search them.
+that saves events, such as operator actions and system messages, and alarms.
+You can search them, see which alarms are open, and how long each one lasted.
 
 It keeps what connectors push. It never checks limits, raises alarms or
 acknowledges them: that is the control system's job.
 
-> **Not ready to use yet.** The add-on itself works, but KairoX can't install
-> it or pass requests on to it yet.
+> **No release yet.** KairoX can install the add-on once the first release of
+> it is published.
 
 ## How it fits in
 

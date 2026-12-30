@@ -5,6 +5,8 @@
 //! acknowledges alarms. Callers reach it through KairoX, which checks who
 //! they are and which streams they may use (docs/design.md).
 
+pub mod alarm;
+pub mod alarms;
 pub mod api;
 pub mod buffer;
 pub mod cassandra;

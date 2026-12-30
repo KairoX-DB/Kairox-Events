@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Kill Cassandra and the add-on while events are pushed, then check that
-every event that was answered "saved" is there exactly once.
+every event that was answered "saved" is there exactly once, and that the list
+of open alarms is what the pushed steps add up to.
 
   scripts/kill-test.py <kairox-events binary> <cassandra container> [keyspace]
 
@@ -47,6 +48,37 @@ t0 = time.time()
 marks = []
 
 
+def push(path, body):
+    """As a connector does: the same again until it is saved."""
+    global retries, slowest
+    while True:
+        t = time.time()
+        try:
+            code, _ = call("POST", path, body)
+        except (OSError, http.client.HTTPException):
+            code = 0
+        slowest = max(slowest, time.time() - t)
+        if code in (200, 202):
+            return code, round(time.time() - t0, 2)
+        retries += 1
+        time.sleep(0.2)
+
+
+def alarm_steps(n):
+    """The next step of 5 of the 50 alarms: raised, acknowledged, cleared, ..."""
+    steps = []
+    for i in range(n // BATCH * 5, n // BATCH * 5 + 5):
+        name = f"A{i % 50}"
+        action = ["raised", "acknowledged", "cleared"][(len(sent.setdefault(name, [])) + i % 50) % 3]
+        at = int(time.time() * 1e6)
+        sent[name].append((at, action))
+        steps.append({"alarm": name, "time": at, "id": f"s{i}", "action": action, "user": "test"})
+    return steps
+
+
+sent = {}  # alarm -> its steps
+
+
 def chaos():
     global proc
     time.sleep(10)
@@ -70,20 +102,11 @@ while n < RATE * SECONDS:
     time.sleep(max(0, due - time.time()))
     batch = [{"time": int(time.time() * 1e6), "id": f"e{i}", "source": f"P{i % 20}", "message": f"event {i}"}
              for i in range(n, n + BATCH)]
-    while True:  # as a connector does: the same events again until they are saved
-        t = time.time()
-        try:
-            code, answer = call("POST", "/events", {"stream": STREAM, "events": batch})
-        except (OSError, http.client.HTTPException):
-            code = 0
-        slowest = max(slowest, time.time() - t)
-        if code in (200, 202):
-            on_disk += BATCH if code == 202 else 0
-            saved.update(e["id"] for e in batch)
-            told.update((e["id"], (code, round(time.time() - t0, 2))) for e in batch)
-            break
-        retries += 1
-        time.sleep(0.2)
+    answer = push("/events", {"stream": STREAM, "events": batch})
+    on_disk += BATCH if answer[0] == 202 else 0
+    saved.update(e["id"] for e in batch)
+    told.update((e["id"], answer) for e in batch)
+    push("/alarms", {"stream": STREAM + "-alarms", "alarms": alarm_steps(n)})
     n += BATCH
 th.join()
 
@@ -116,6 +139,22 @@ for name, extra in [("by time", {}), ("by source", {"sources": [f"P{i}" for i in
             print(f"  missing {i}: answered {told[i][0]} at {told[i][1]} s")
         print("\n".join(f"  {at:5.1f} s  {what}" for what, at in marks))
         sys.exit("FAILED, see " + data + "/log")
+
+code, p = call("POST", "/alarms/active", {"filter": {"streams": [STREAM + "-alarms"]}, "limit": 1000})
+assert code == 200, p
+is_open = {a["alarm"]: (a["active"], a["acknowledged"]) for a in p["alarms"]}
+last = {"raised": (True, False), "acknowledged": (True, True)}
+want = {name: last[l[-1][1]] for name, l in sent.items() if l[-1][1] != "cleared"}
+steps = 0
+for name, l in sent.items():
+    code, p = call("POST", "/alarms/history", {"stream": STREAM + "-alarms", "alarm": name})
+    assert code == 200, p
+    steps += len(p["steps"])
+    if len(p["steps"]) != len(l):
+        sys.exit(f"FAILED: {name} has {len(p['steps'])} steps, {len(l)} were saved")
+if is_open != want:
+    sys.exit(f"FAILED: open alarms {is_open}, expected {want}")
+print(f"alarms: {steps} steps read, none missing or double; all {len(want)} open alarms right")
 proc.terminate()
 print(f"{len(saved)} events saved, {on_disk} of them first on disk, {retries} retries, slowest answer {slowest:.1f} s")
 for what, at in marks:

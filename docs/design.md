@@ -16,6 +16,7 @@ All in KairoX's keyspace:
 | `event_sources` | stream, source and day | what did TIC101 do last week? |
 | `event_slots` | stream and 30 days | which 10 minutes hold anything? |
 | `event_streams` | one | which streams are there, how long are they kept? |
+| `event_alarms` | stream and one of 16 parts | which alarms are open? |
 
 - **Every event is stored twice**, in the first two tables. The index is
   written first, so an event is never saved where a search would miss it.
@@ -29,6 +30,25 @@ All in KairoX's keyspace:
   time and id, without the cost of a read or a lightweight transaction.
   Between servers this is as exact as their clocks are. One gap: if a sender
   reuses an id and time for another *source*, the by-source table keeps both.
+
+## Alarms
+
+- **A step of an alarm is an event**, with a second name beside its source, so
+  the steps of one alarm are read from `event_sources` like those of a source.
+- **The present state is one row per alarm**, a map with an entry per field.
+  Each entry is written with the time of the step that set it as Cassandra's
+  write time. So Cassandra itself keeps the newest, field by field, and steps
+  may come late, twice, in any order and through any server. Nothing is read
+  before it is written.
+- **Same time:** the text of an entry starts with when it was received, and of
+  two entries with the same write time Cassandra keeps the greater text.
+- **A step more than a day in the future is refused.** It would win over every
+  real change until then.
+- The list of open alarms reads every alarm the stream ever had and filters.
+  With 50,000 alarms that took about 0.6 seconds in a cloud container.
+- The check before a step leaves the log (below) covers the present state too.
+- Retention forgets closed alarms whose last change is older than the stream
+  keeps. Open ones stay, however old.
 
 ## Searching
 
@@ -83,5 +103,5 @@ stay hidden, also when the retention was made longer in between.
 
 ## Not included
 
-Writing over gRPC, reading from Kafka, and alarm records with a list of active
-alarms (issue 3).
+Writing over gRPC, reading from Kafka, and anything that acts on an alarm:
+checking limits, raising, or acknowledging in the plant.

@@ -8,8 +8,9 @@
 //! time and id changes nothing. These write times are far below normal
 //! ones, so ordinary deletes and restored snapshots still win over them.
 
+use crate::alarm::{Cell, Current, FIELDS, cells};
 use crate::event::{Body, Event};
-use crate::store::{Error, Events, Partition, Result, Store, Stream, day_of, slot_of};
+use crate::store::{Error, Events, Partition, Result, Store, Stream, day_of, slot_of, sources};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use scylla::client::execution_profile::ExecutionProfile;
@@ -27,6 +28,8 @@ use tokio::sync::OnceCell;
 const FAR: i64 = 4_102_444_800_000_000;
 /// Slots per index partition (30 days).
 const INDEX: i64 = 4320;
+/// Partitions the alarms of a stream are spread over.
+const PARTS: i32 = 16;
 const PARALLEL: usize = 128;
 /// An index entry is written again after this long, so it returns soon
 /// after a snapshot restore replaced the tables.
@@ -62,6 +65,10 @@ struct Conn {
     del_source: PreparedStatement,
     del_index: PreparedStatement,
     ping: PreparedStatement,
+    ins_alarm: PreparedStatement,
+    alarms: PreparedStatement,
+    alarm: PreparedStatement,
+    del_alarm: PreparedStatement,
 }
 
 pub struct Cassandra {
@@ -80,6 +87,21 @@ fn bad(e: impl std::fmt::Display) -> Error {
 
 fn write_time(received: i64) -> i64 {
     (FAR - received) / 1000
+}
+
+/// The part of a stream's alarms this one is in. Never change it: rows
+/// would not be found again.
+fn part_of(alarm: &str) -> i32 {
+    let h = alarm.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    (h % PARTS as u64) as i32
+}
+
+type AlarmRow = (String, String, Option<HashMap<String, String>>);
+
+fn current((alarm, branch, fields): AlarmRow) -> Current {
+    let fields = fields.unwrap_or_default();
+    let cell = |f: &&'static str| Some((*f, Cell::parse(fields.get(*f)?)?));
+    Current { alarm, branch, cells: FIELDS.iter().filter_map(cell).collect() }
 }
 
 impl Cassandra {
@@ -134,6 +156,12 @@ impl Cassandra {
                 "CREATE TABLE IF NOT EXISTS {ks}.event_streams (part int, stream text, retention_days int, \
                  PRIMARY KEY ((part), stream))"
             ),
+            // Every entry of the map has its own write time: the time of the
+            // step that set it. So Cassandra itself keeps the newest.
+            format!(
+                "CREATE TABLE IF NOT EXISTS {ks}.event_alarms (stream text, part int, alarm text, branch text, \
+                 fields map<text, text>, PRIMARY KEY ((stream, part), alarm, branch))"
+            ),
         ] {
             session.query_unpaged(q, &[]).await.map_err(down)?;
         }
@@ -184,6 +212,23 @@ impl Cassandra {
             del_index: prep(format!("DELETE FROM {ks}.event_slots WHERE stream = ? AND month = ? AND slot = ?"))
                 .await?,
             ping: prep(format!("SELECT stream FROM {ks}.event_streams WHERE part = 0 LIMIT 1")).await?,
+            ins_alarm: prep(format!(
+                "UPDATE {ks}.event_alarms USING TIMESTAMP ? SET fields = fields + ? \
+                 WHERE stream = ? AND part = ? AND alarm = ? AND branch = ?"
+            ))
+            .await?,
+            alarms: prep(format!("SELECT alarm, branch, fields FROM {ks}.event_alarms WHERE stream = ? AND part = ?"))
+                .await?,
+            alarm: prep(format!(
+                "SELECT alarm, branch, fields FROM {ks}.event_alarms \
+                 WHERE stream = ? AND part = ? AND alarm = ? AND branch = ?"
+            ))
+            .await?,
+            del_alarm: prep(format!(
+                "DELETE FROM {ks}.event_alarms USING TIMESTAMP ? \
+                 WHERE stream = ? AND part = ? AND alarm = ? AND branch = ?"
+            ))
+            .await?,
             session,
         })
     }
@@ -223,16 +268,57 @@ impl Store for Cassandra {
             let (data, at) = (e.data(), write_time(e.body.received));
             let slot = (&e.stream, slot_of(e.time), e.time, &e.id, &data, at);
             let slot = c.session.execute_unpaged(&c.ins_slot, slot);
-            if e.body.source.is_empty() {
-                slot.await.map_err(down)?;
-            } else {
-                let source = (&e.stream, &e.body.source, day_of(e.time), e.time, &e.id, &data, at);
-                let source = c.session.execute_unpaged(&c.ins_source, source);
-                futures::try_join!(slot, source).map_err(down)?;
-            }
+            let names = sources(e);
+            let named = names.iter().map(|name| {
+                let row = (&e.stream, name, day_of(e.time), e.time, &e.id, &data, at);
+                c.session.execute_unpaged(&c.ins_source, row)
+            });
+            futures::try_join!(slot, futures::future::try_join_all(named)).map_err(down)?;
             Ok(())
         });
-        all(writes.collect()).await
+        all(writes.collect()).await?;
+        self.write_alarms(&events).await
+    }
+
+    async fn write_alarms(&self, steps: &[Event]) -> Result<()> {
+        let c = self.conn().await?;
+        let write = |e: &Event| {
+            let a = e.body.alarm.clone()?;
+            let fields: HashMap<&str, String> = cells(e).into_iter().map(|(f, cell)| (f, cell.text())).collect();
+            let row = (e.time, fields, e.stream.clone(), part_of(&a.alarm), a.alarm, a.branch);
+            Some(async move { c.session.execute_unpaged(&c.ins_alarm, row).await.map(drop).map_err(down) })
+        };
+        all(steps.iter().filter_map(write).collect()).await
+    }
+
+    async fn alarms(&self, stream: &str) -> Result<Vec<Current>> {
+        let c = self.conn().await?;
+        let parts: Vec<Vec<Current>> = futures::stream::iter(0..PARTS)
+            .map(|part| async move {
+                let rows = c.session.execute_iter(c.alarms.clone(), (stream, part)).await.map_err(down)?;
+                rows.rows_stream::<AlarmRow>().map_err(bad)?.map_ok(current).try_collect().await.map_err(down)
+            })
+            .buffered(PARTS as usize)
+            .try_collect()
+            .await?;
+        Ok(parts.concat())
+    }
+
+    async fn alarm(&self, stream: &str, alarm: &str, branch: &str) -> Result<Current> {
+        let c = self.conn().await?;
+        let key = (stream, part_of(alarm), alarm, branch);
+        let rows = c.session.execute_unpaged(&c.alarm, key).await.map_err(down)?.into_rows_result().map_err(bad)?;
+        Ok(rows.maybe_first_row::<AlarmRow>().map_err(bad)?.map(current).unwrap_or_default())
+    }
+
+    async fn delete_alarms(&self, stream: &str, alarms: &[Current]) -> Result<()> {
+        let c = self.conn().await?;
+        for a in alarms {
+            // As of its last change, so that a later one brings it back.
+            let row = (a.changed(), stream, part_of(&a.alarm), &a.alarm, &a.branch);
+            c.session.execute_unpaged(&c.del_alarm, row).await.map_err(down)?;
+        }
+        Ok(())
     }
 
     async fn slots(&self, stream: &str, from: i64, to: i64) -> Result<Vec<i64>> {

@@ -109,3 +109,95 @@ read so far: ask again with `after` and add them up.
 `{"retention_days": 365}` keeps the events for 365 days, and `null` for ever,
 which is the default. Older events are deleted within an hour, a whole day
 (UTC) at a time.
+
+## Alarms: `POST /alarms`
+
+One entry for each step of an alarm. The plant's control system raises alarms
+and operators acknowledge them there; the add-on keeps the record.
+
+```json
+{
+  "stream": "boiler01",
+  "alarms": [
+    {"alarm": "TIC101.HighHigh", "time": "2026-12-30T08:30:00+05:30", "action": "raised",
+     "source": "TIC101", "severity": 900, "message": "Boiler temperature very high",
+     "value": 412.5, "limit": 400},
+    {"alarm": "TIC101.HighHigh", "time": "2026-12-30T08:31:10+05:30", "action": "acknowledged",
+     "user": "asha", "comment": "Valve opened"},
+    {"alarm": "TIC101.HighHigh", "time": "2026-12-30T08:42:00+05:30", "action": "cleared"}
+  ]
+}
+```
+
+| Field | |
+|---|---|
+| `alarm` | Required. The alarm's own id, the same in every step |
+| `time` | Required, as for events. At most a day in the future |
+| `action`, `state` | What happened. At least one of them |
+| `id` | The sender's id of the step |
+| `branch` | An earlier occurrence that still waits for an operator while the alarm is raised again |
+| `name`, `source`, `type`, `severity`, `message` | What the alarm is about |
+| `value`, `limit`, `unit` | The reading, and the limit it crossed |
+| `user`, `station`, `comment` | Who did the step, where, and what they wrote |
+| `needs_ack` | `false` with `raised`: nobody will acknowledge it, so it closes when it clears |
+| `attributes` | Any other names and values, at most 100 |
+
+**`action`** is one of `raised`, `acknowledged`, `confirmed`, `cleared`,
+`shelved`, `unshelved`, `suppressed`, `unsuppressed`, `out_of_service`,
+`in_service`, `enabled`, `disabled`, `changed` (another severity, message or
+value), `commented` and `lost` (the sender no longer sees the alarm: it ended,
+nobody knows when).
+
+**`state`** is for senders that report the whole state each time, as OPC UA
+servers do. It holds any of `active`, `acknowledged`, `confirmed`, `shelved`,
+`suppressed`, `out_of_service`, `enabled` and `open`, each `true`, `false` or
+`null` for unknown, and `active_since`, a time. What it leaves out stays as it
+was. With both, the state wins over the action.
+
+An alarm is **open** while it is active or waits to be acknowledged. A
+disabled or lost one is not. When the sender gives `open`, that decides.
+
+The answers are those of `POST /events`. A step is the same, and saved once,
+when stream, alarm, branch, time, id and all its content are the same. Steps
+may arrive in any order. Of two with the same time, the one received last
+counts, and in one request the later one.
+
+Every step is also an event with the category `alarm`, so `/events/query`,
+`/events/count` and the retention of the stream cover alarms too.
+
+## Open alarms: `POST /alarms/active`
+
+```json
+{"filter": {"streams": ["boiler01"], "severity_min": 500, "state": {"shelved": false}}, "limit": 100}
+```
+
+`streams` is required. Other filters: `alarms`, `sources`, `types`,
+`severity_max` and `state`. The most severe come first, then those that
+changed last. `limit` is at most 10,000 and 1,000 unless given; `total` counts
+all that match. Each alarm has its present state, `active_since`,
+`acknowledged_at`, `acknowledged_by` and `changed`. A start that nobody
+reported is `null`.
+
+## One alarm: `POST /alarms/history`
+
+```json
+{"stream": "boiler01", "alarm": "TIC101.HighHigh"}
+```
+
+`from` and `to` are optional; without them it covers 30 days. The answer holds
+`occurrences`, each time it was active with `raised`, `acknowledged`,
+`acknowledged_by`, `cleared`, `lost`, `seconds_to_acknowledge` and
+`seconds_active`, and the `steps`, newest first. `complete` is false when
+there were more than 10,000 steps, and the oldest are left out.
+
+## Search steps: `POST /alarms/query`
+
+As `/events/query`, with the extra filter `alarms`. The answer holds `alarms`,
+the steps.
+
+## Rebuild: `POST /alarms/rebuild`
+
+`{"streams": ["boiler01"], "from": "2026-01-01T00:00:00Z"}` works out the
+present state from the saved steps again, for example after a restore. It is
+safe at any time. When `next` is not null, send the same request with
+`"after": "<next>"`.

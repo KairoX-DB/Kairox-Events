@@ -1,6 +1,7 @@
 //! Deleting events that are older than their stream keeps them.
 
-use crate::store::{DAY, Partition, Result, SLOT, Store, day_of};
+use crate::alarm;
+use crate::store::{DAY, Partition, Result, SLOT, Store, day_of, sources as names};
 use futures::TryStreamExt;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,14 +27,13 @@ pub async fn run(store: &dyn Store, now: i64) -> Result<usize> {
                 let p = Partition::Slot { stream: s.name.clone(), slot: *slot };
                 let mut events = store.read(&p, i64::MIN, i64::MAX, false).await?;
                 while let Some(e) = events.try_next().await? {
-                    if !e.body.source.is_empty() {
-                        sources.insert(e.body.source);
-                    }
+                    sources.extend(names(&e));
                 }
             }
             store.delete(&s.name, day, &slots, &sources).await?;
             deleted += 1;
         }
+        alarm::forget_closed(store, &s.name, first_kept).await?;
     }
     Ok(deleted)
 }

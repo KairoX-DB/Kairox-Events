@@ -2,6 +2,9 @@
 //! Cassandra when `KAIROX_EVENTS_TEST_CASSANDRA` holds its address.
 
 use futures::TryStreamExt;
+use kairox_events::alarm::Current;
+use kairox_events::alarm::NewAlarm;
+use kairox_events::alarms::{self, ActiveQuery};
 use kairox_events::buffer::{Saved, Saver};
 use kairox_events::cassandra::{Cassandra, Config};
 use kairox_events::event::{Event, NewEvent};
@@ -81,7 +84,149 @@ macro_rules! on_every_store {
         }
     )* };
 }
-on_every_store!(stored_once, never_changes, filters, pages, reads_are_bounded, counts, two_streams, old_events_go);
+on_every_store!(
+    stored_once,
+    never_changes,
+    filters,
+    pages,
+    reads_are_bounded,
+    counts,
+    two_streams,
+    old_events_go,
+    alarms_in_any_order,
+    alarm_history,
+    lost_alarm_state_is_noticed,
+    closed_alarms_go,
+    rebuilt
+);
+
+fn al(stream: &str, v: Value, received: i64) -> Event {
+    serde_json::from_value::<NewAlarm>(v).unwrap().check(Some(stream), T + received).unwrap()
+}
+
+async fn open(s: &dyn Store, stream: &str, state: Value) -> Vec<Value> {
+    let q = json!({"filter": {"streams": [stream], "state": state}});
+    alarms::active(s, serde_json::from_value::<ActiveQuery>(q).unwrap(), T + DAY).await.unwrap().alarms
+}
+
+async fn story(s: &dyn Store, stream: &str, alarm: &str) -> alarms::History {
+    let q = json!({"stream": stream, "alarm": alarm, "from": T - DAY, "to": T + DAY});
+    alarms::history(s, serde_json::from_value(q).unwrap(), T + DAY).await.unwrap()
+}
+
+/// The life of one alarm, one step a second.
+fn life(st: &str, alarm: &str) -> Vec<Event> {
+    [
+        json!({"action": "raised", "severity": 900, "source": "P1", "value": 412.5}),
+        json!({"action": "acknowledged", "user": "asha"}),
+        json!({"action": "shelved"}),
+        json!({"action": "cleared"}),
+        json!({"action": "raised", "severity": 500}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, mut v)| {
+        v["alarm"] = alarm.into();
+        v["time"] = (T + i as i64 * SEC).into();
+        al(st, v, i as i64)
+    })
+    .collect()
+}
+
+async fn alarms_in_any_order(s: Arc<dyn Store>) {
+    let st = fresh("alarms");
+    let (a, mut b) = (life(&st, "A"), life(&st, "B"));
+    b.reverse();
+    for e in a.iter().chain(&b).chain(&a[..2]) {
+        s.write(vec![e.clone()]).await.unwrap();
+    }
+    s.write(life(&st, "C")[..4].to_vec()).await.unwrap();
+    s.write(vec![al(&st, json!({"alarm": "A", "branch": "old", "time": T, "action": "raised"}), 0)]).await.unwrap();
+    let mut l = open(&*s, &st, json!({})).await;
+    assert_eq!(l.len(), 3, "C is closed: {l:?}");
+    // The two with a severity come first.
+    assert_eq!(l.pop().unwrap()["branch"], "old");
+    l.sort_by_key(|a| a["alarm"].to_string());
+    for (a, name) in l.iter().zip(["A", "B"]) {
+        assert_eq!((&a["alarm"], &a["active"], &a["acknowledged"]), (&json!(name), &json!(true), &json!(false)));
+        assert_eq!((&a["severity"], &a["source"], &a["shelved"]), (&json!(500), &json!("P1"), &json!(true)));
+        assert_eq!(a["active_since"], "2026-12-29T00:00:04.000000Z");
+        assert_eq!(a["acknowledged_by"], Value::Null, "that was the time before");
+    }
+    assert_eq!(open(&*s, &st, json!({"shelved": false})).await.len(), 1);
+}
+
+async fn alarm_history(s: Arc<dyn Store>) {
+    let st = fresh("history");
+    s.write(life(&st, "A")).await.unwrap();
+    s.write(life(&st, "B")).await.unwrap();
+    let h = story(&*s, &st, "A").await;
+    assert_eq!((h.steps.len(), h.occurrences.len(), h.complete), (5, 2, true));
+    let o = h.occurrences[0].json();
+    assert_eq!((&o["seconds_to_acknowledge"], &o["seconds_active"]), (&json!(1.0), &json!(3.0)));
+    assert_eq!(o["acknowledged_by"], "asha");
+    // Alarm steps are events too, but a source with the alarm's name has none.
+    let f = |v: &str| json!({"filter": {"streams": [st], "from": T, "to": T + 9 * SEC, v: ["A"]}});
+    assert_eq!(find(&*s, f("sources")).await.events.len(), 0);
+    let all = json!({"filter": {"streams": [st], "from": T, "to": T + 9 * SEC, "categories": ["alarm"]}});
+    assert_eq!(find(&*s, all).await.events.len(), 10);
+
+    // A sender of whole states does not say when they began.
+    let state = |t: i64, v: Value| al(&st, json!({"alarm": "S", "time": T + t * SEC, "user": "ravi", "state": v}), t);
+    s.write(vec![
+        state(1, json!({"active": false, "acknowledged": true})),
+        state(2, json!({"active": true, "acknowledged": false})),
+        state(3, json!({"active": true, "acknowledged": true})),
+        state(4, json!({"active": true, "acknowledged": true})),
+    ])
+    .await
+    .unwrap();
+    let l = open(&*s, &st, json!({"acknowledged": true})).await;
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0]["active_since"], "2026-12-29T00:00:02.000000Z");
+    assert_eq!(
+        (&l[0]["acknowledged_at"], &l[0]["acknowledged_by"]),
+        (&json!("2026-12-29T00:00:03.000000Z"), &json!("ravi"))
+    );
+}
+
+/// The check before a step leaves the disk also looks at the present state.
+async fn lost_alarm_state_is_noticed(s: Arc<dyn Store>) {
+    let st = fresh("noticed");
+    let steps = life(&st, "A");
+    s.write(steps.clone()).await.unwrap();
+    assert_eq!(s.missing(&steps).await.unwrap(), vec![]);
+    let now = s.alarms(&st).await.unwrap();
+    s.delete_alarms(&st, &now).await.unwrap();
+    assert_eq!(s.alarms(&st).await.unwrap(), vec![]);
+    assert_eq!(s.missing(&steps).await.unwrap().len(), steps.len());
+}
+
+async fn closed_alarms_go(s: Arc<dyn Store>) {
+    let st = fresh("closed");
+    s.write(life(&st, "open")).await.unwrap();
+    s.write(life(&st, "closed")[..4].to_vec()).await.unwrap();
+    s.set_retention(&st, Some(1)).await.unwrap();
+    let names = |l: Vec<Current>| l.into_iter().map(|a| a.alarm).collect::<Vec<_>>();
+    retention::run(&*s, T + DAY).await.unwrap();
+    assert_eq!(s.alarms(&st).await.unwrap().len(), 2, "not old enough");
+    retention::run(&*s, T + 3 * DAY).await.unwrap();
+    assert_eq!(names(s.alarms(&st).await.unwrap()), ["open"], "an open alarm stays, however old");
+    assert_eq!(story(&*s, &st, "closed").await.steps.len(), 0);
+    let again = al(&st, json!({"alarm": "closed", "time": T + 4 * DAY, "action": "raised"}), 4 * DAY);
+    s.write(vec![again]).await.unwrap();
+    assert_eq!(s.alarms(&st).await.unwrap().len(), 2);
+}
+
+async fn rebuilt(s: Arc<dyn Store>) {
+    let st = fresh("rebuilt");
+    s.write(life(&st, "A")).await.unwrap();
+    let q = json!({"streams": [st], "from": T, "to": T + DAY});
+    let before = s.alarms(&st).await.unwrap();
+    let r = alarms::rebuild(&*s, serde_json::from_value(q).unwrap(), T + DAY).await.unwrap();
+    assert_eq!(r, (5, None));
+    assert_eq!(s.alarms(&st).await.unwrap(), before);
+}
 
 async fn stored_once(s: Arc<dyn Store>) {
     let st = fresh("once");
@@ -317,6 +462,21 @@ impl Store for Flaky {
     }
     async fn delete(&self, s: &str, day: i64, slots: &[i64], so: &BTreeSet<String>) -> Result<()> {
         self.inner.delete(s, day, slots, so).await
+    }
+    async fn alarms(&self, s: &str) -> Result<Vec<Current>> {
+        self.up()?;
+        self.inner.alarms(s).await
+    }
+    async fn alarm(&self, s: &str, a: &str, b: &str) -> Result<Current> {
+        self.up()?;
+        self.inner.alarm(s, a, b).await
+    }
+    async fn write_alarms(&self, l: &[Event]) -> Result<()> {
+        self.up()?;
+        self.inner.write_alarms(l).await
+    }
+    async fn delete_alarms(&self, s: &str, l: &[Current]) -> Result<()> {
+        self.inner.delete_alarms(s, l).await
     }
     async fn check(&self) -> Result<()> {
         self.up()

@@ -1,6 +1,18 @@
 # API
 
-These are the add-on's own addresses. Every request but `/health` needs
+**Going through KairoX, as connectors and programs do?** Put `/api/v1` before
+each address and send a KairoX API key:
+
+```sh
+curl -X POST http://localhost:8080/api/v1/events/query \
+  -H "Authorization: Bearer $KAIROX_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"filter": {"streams": ["boiler01"],
+        "from": "2026-12-29T08:00:00+05:30", "to": "2026-12-29T09:00:00+05:30"}}'
+```
+
+The rest of this page describes the add-on's own addresses, which only KairoX
+calls. Every request but `/health` needs
 `Authorization: Bearer <the shared token>`. Errors are
 `{"errors": ["..."]}`.
 

@@ -1,0 +1,46 @@
+[package]
+name = "kairox-events"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Optional add-on for KairoX Historian: saves and searches events in KairoX's Cassandra."
+repository = "https://github.com/KairoX-DB/Kairox-Events"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+futures = "0.3"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+# The same disk log KairoX and its connectors use.
+kairox-wal = { git = "https://github.com/KairoX-DB/KairoX", rev = "85fc0a26236f58e7b5d8a69cb3d6510d4566ca6b" }
+scylla = "1.10.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2.6"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.7", features = ["decompression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+proptest = { version = "1.7", default-features = false, features = ["std"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+debug = 0
+[profile.test]
+debug = 0

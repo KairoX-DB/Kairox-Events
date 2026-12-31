@@ -56,7 +56,7 @@ so nothing is dropped silently. One request holds at most 10,000 events and
 
 | Answer | Meaning | What the sender does |
 |---|---|---|
-| 200 `{"saved": 1}` | Saved, and a search finds them | |
+| 200 `{"saved": 1}` | Saved | |
 | 202 `{"saved": 1, "waiting": true}` | Saved on this server's disk, but Cassandra doesn't have them yet | |
 | 400 | At least one event is wrong. **None** was saved | Fix it |
 | 503 | Cassandra is down and the disk buffer is full | Send the same events again later |
@@ -93,8 +93,20 @@ The answer holds `events` and `next`. When `next` is not null there may be
 more: send the same request with `"after": "<next>"`. A request reads at most
 `max_read` events (200,000 unless the filter says otherwise, at most
 1,000,000), so a page can hold fewer events than `limit`, or none, and still
-have a `next`. `waiting` says how many events are on this server's disk and
-can't be found yet.
+have a `next`.
+
+**Events that wait for Cassandra are found too.** `waiting` says how many
+there are on this server. Two things can make an answer incomplete, and then
+`partial` is true and `problem` says why:
+
+- Cassandra can't be reached. The answer is 503, unless the request says
+  `"partial": true`: then it holds the waiting events only.
+- More events wait than fit in the memory for searches
+  (`KAIROX_EVENTS_SEARCH_MB`). The oldest of them are not found until they
+  are in Cassandra.
+
+This holds for counting and for alarms as well. Each server knows only the
+events that wait on itself, with the copies other servers gave it.
 
 ## Count: `POST /events/count`
 
@@ -109,6 +121,28 @@ read so far: ask again with `after` and add them up.
 `{"retention_days": 365}` keeps the events for 365 days, and `null` for ever,
 which is the default. Older events are deleted within an hour, a whole day
 (UTC) at a time.
+
+## Files: `POST /events/export` and `POST /events/import`
+
+KairoX's **Export data** and **Import data** use these.
+
+- **Export** takes a search and answers `rows` and `next`, oldest first. A row
+  is an event with everything needed to save it again: also when it was
+  received, and an alarm step as it is stored.
+- **Import** takes `{"rows": [...]}`: such rows, or events and alarm steps as
+  senders push them, each with its `stream`. It saves the good ones and lists
+  the others in `rejected`. `"dry_run": true` only checks.
+
+Importing the same rows twice, or where they came from, changes nothing.
+
+## Copies: `x-kairox-received`
+
+The answer 202 carries this header: when the events were received, in
+microseconds since 1970. KairoX sends the same request with the header to the
+add-on on another server, which then saves the events as the first one would.
+It answers 202 as soon as they are on its disk.
+That server refuses with 503 when its log is half full, so its own events
+always have room.
 
 ## Alarms: `POST /alarms`
 

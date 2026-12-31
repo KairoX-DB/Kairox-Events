@@ -516,7 +516,7 @@ async fn events_wait_on_disk_while_cassandra_is_down() {
 async fn confirmed_and_lost_events_come_back() {
     let dir = tempfile::tempdir().unwrap();
     let s = Arc::new(Flaky::default());
-    let saver = Saver::start_with(s.clone(), dir.path(), 64 << 20, Duration::from_millis(600)).unwrap();
+    let saver = Saver::start_with(s.clone(), dir.path(), 64 << 20, 64 << 20, Duration::from_millis(600)).unwrap();
     let e = |i: i64| vec![ev("s", json!({"time": T + i, "id": format!("{i}"), "source": "P"}), 1)];
     assert_eq!(saver.save(e(1)).await, Ok(Saved::Stored));
     s.forgetful.store(true, SeqCst);
@@ -535,7 +535,7 @@ async fn gives_up_on_events_that_never_appear() {
     let dir = tempfile::tempdir().unwrap();
     let s = Arc::new(Flaky::default());
     s.forgetful.store(true, SeqCst);
-    let saver = Saver::start_with(s, dir.path(), 64 << 20, Duration::from_millis(120)).unwrap();
+    let saver = Saver::start_with(s, dir.path(), 64 << 20, 64 << 20, Duration::from_millis(120)).unwrap();
     assert_eq!(saver.save(vec![ev("s", json!({"time": T, "id": "1"}), 1)]).await, Ok(Saved::Stored));
     until("it gives up", || saver.all_checked()).await;
 }
@@ -546,7 +546,7 @@ async fn a_large_backlog_is_finished() {
     let dir = tempfile::tempdir().unwrap();
     let s = Arc::new(Flaky::default());
     s.down.store(true, SeqCst);
-    let saver = Saver::start_with(s.clone(), dir.path(), 64 << 20, Duration::from_millis(600)).unwrap();
+    let saver = Saver::start_with(s.clone(), dir.path(), 64 << 20, 64 << 20, Duration::from_millis(600)).unwrap();
     for i in 0..15 {
         let e = |j: i64| ev("s", json!({"time": T + i * 100 + j, "message": "x".repeat(1000)}), 1);
         assert_eq!(saver.save((0..100).map(e).collect()).await, Ok(Saved::Waiting));
@@ -598,4 +598,80 @@ async fn a_full_buffer_refuses() {
     };
     assert!(matches!(refused, Error::Unavailable(_)));
     assert_eq!(saver.waiting(), saved as u64);
+}
+
+/// What waits for Cassandra is found like the rest, in the right order and
+/// once, also when Cassandra has it already.
+#[tokio::test]
+async fn waiting_events_are_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Flaky::default());
+    let e = |i: i64, src: &str| ev("s", json!({"time": T + i, "id": format!("{i}"), "source": src}), 1);
+    let saver = Saver::start(s.clone(), dir.path(), 64 << 20).unwrap();
+    assert_eq!(saver.save(vec![e(1, "A"), e(3, "A"), e(5, "B")]).await, Ok(Saved::Stored));
+    saver.save(vec![al("s", json!({"alarm": "X", "time": T, "action": "raised"}), 0)]).await.unwrap();
+    s.down.store(true, SeqCst);
+    let mut late = vec![e(2, "A"), e(3, "A"), e(4, "B"), ev("t", json!({"time": T, "id": "t"}), 1)];
+    late.push(al("s", json!({"alarm": "X", "time": T + 9, "action": "acknowledged", "user": "asha"}), 9));
+    assert_eq!(saver.save(late).await, Ok(Saved::Waiting));
+
+    // Cassandra answers again, but the add-on has not caught up: only reads.
+    let calm = Arc::new(Memory::default());
+    calm.write(vec![e(1, "A"), e(3, "A"), e(5, "B")]).await.unwrap();
+    calm.write(vec![al("s", json!({"alarm": "X", "time": T, "action": "raised"}), 0)]).await.unwrap();
+    let view = saver.view_of(calm);
+    let filter = json!({"streams": ["s"], "from": T, "to": T + 8, "types": [""]});
+    for (order, want) in [("oldest_first", ["1", "2", "3", "4", "5"]), ("newest_first", ["5", "4", "3", "2", "1"])] {
+        let mut got = vec![];
+        let mut after = Value::Null;
+        // Two at a time, so that pages end inside both.
+        loop {
+            let p = find(&view, json!({"filter": filter, "order": order, "limit": 2, "after": after})).await;
+            got.extend(p.events.iter().filter(|e| e.body.alarm.is_none()).map(|e| e.id.clone()));
+            match p.next {
+                Some(n) => after = n.into(),
+                None => break,
+            }
+        }
+        assert_eq!(got, want);
+    }
+    let p = find(&view, json!({"filter": {"streams": ["s"], "from": T, "to": T + 8, "sources": ["A"]}})).await;
+    assert_eq!(ids(&p), ["3", "2", "1"]);
+    assert_eq!(tally(&view, json!({"filter": {"streams": ["t"], "from": T, "to": T}})).await.total, 1);
+    assert_eq!(view.streams().await.unwrap().len(), 2);
+    let a = open(&view, "s", json!({})).await;
+    assert_eq!((a.len(), &a[0]["active"], &a[0]["acknowledged_by"]), (1, &json!(true), &json!("asha")));
+    assert_eq!(story(&view, "s", "X").await.steps.len(), 2);
+
+    // Without Cassandra: what waits.
+    let alone = saver.waiting_only();
+    let p = find(&alone, json!({"filter": filter})).await;
+    assert_eq!(ids(&p), ["4", "3", "2"]);
+
+    s.down.store(false, SeqCst);
+    until("the log is emptied", || saver.waiting() == 0).await;
+    assert!(saver.waiting_only().streams().await.unwrap().is_empty(), "nothing is held twice");
+    let p = find(&saver.view(), json!({"filter": filter, "order": "oldest_first"})).await;
+    assert_eq!(p.events.iter().filter(|e| e.body.alarm.is_none()).count(), 5);
+}
+
+/// Searches keep to their memory and say what they leave out.
+#[tokio::test]
+async fn too_many_waiting_events_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Flaky::default());
+    s.down.store(true, SeqCst);
+    let saver = Saver::start_with(s.clone(), dir.path(), 64 << 20, 10_000, Duration::from_millis(600)).unwrap();
+    for i in 0..20 {
+        let e = ev("s", json!({"time": T + i, "id": format!("{i:02}"), "message": "x".repeat(400)}), 1);
+        assert_eq!(saver.save(vec![e]).await, Ok(Saved::Waiting));
+    }
+    let q = json!({"filter": {"streams": ["s"], "from": T, "to": T + 99}});
+    let p = find(&saver.waiting_only(), q.clone()).await;
+    assert!(!p.events.is_empty() && p.events[0].id == "19", "the newest stay");
+    assert_eq!(p.events.len() as u64 + saver.left_out(), 20);
+    s.down.store(false, SeqCst);
+    until("the log is emptied", || saver.waiting() == 0).await;
+    assert_eq!(saver.left_out(), 0);
+    assert_eq!(find(&saver.view(), q).await.events.len(), 20);
 }

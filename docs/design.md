@@ -56,6 +56,11 @@ A search reads in time order, opens up to 32 partitions ahead, and stops at
 its page size or at `max_read`. It returns where it stopped. Searching for a
 rare word over years is therefore many short requests.
 
+Events in the log that Cassandra does not have yet are held in memory too, up
+to 256 MB (about half a million short events). Every read merges them with
+what Cassandra has. An event leaves the memory only after Cassandra has it,
+and the memory is asked first, so an event on its way is never missed.
+
 ## When is an event saved?
 
 **Cassandra's "written" is not enough.** Unless it is set up otherwise,
@@ -84,15 +89,32 @@ seconds. Don't raise it to more than 20.
 
 | What fails | What happens |
 |---|---|
-| Cassandra | New events wait in the log and go to Cassandra when it returns, with those it may have lost. Searches answer 503 until then |
+| Cassandra | New events wait in the log and go to Cassandra when it returns, with those it may have lost. Searches find the waiting ones if the request allows a partial answer, and answer 503 otherwise |
 | The add-on | It goes on with the log when it starts again. Senders repeat what was not answered |
 | Power of the server | The same: the log is on disk |
 | The log is full | The sender gets 503 and has to keep the events |
-| **This server's disk, while Cassandra is down** | **The events that were waiting on it are lost.** They have no second copy until Cassandra has them |
+| **This server's disk, while Cassandra is down** | In a KairoX cluster another server has a copy and saves it. **On a single server the events that were waiting are lost** |
 
-The last row is weaker than for readings, whose log KairoX copies to a second
-server. A 3-server cluster with 3 copies goes on saving when one server dies,
-so events don't wait there.
+If that Cassandra did not only stop answering but crashed, and it was the only
+one with the newest events, the copy does not cover the last moment before the
+crash: Cassandra had confirmed those events, so nobody made a copy, and only
+the first server's log still has them. They are lost if both fail at once.
+With two or more copies in Cassandra, another Cassandra server has them.
+
+## The copy on another server
+
+When events have to wait, KairoX gives the same request to the add-on on
+another server before it answers the sender. That add-on simply saves them, in
+its own log and then in Cassandra. Nobody has to notice that the first server
+died, and nothing has to be cleaned up when it did not: both save the same
+events, and an event is stored once. For that the copy carries the time the
+first server received the events, which decides which of two versions stays.
+
+If no other server takes the copy within a few seconds, the sender is answered
+anyway, and the answer says that there is no copy.
+
+Events that Cassandra confirmed but may still lose (step 2 above) are not
+copied. With two or more copies in Cassandra another node has them.
 
 ## Retention
 
@@ -103,5 +125,5 @@ stay hidden, also when the retention was made longer in between.
 
 ## Not included
 
-Writing over gRPC, reading from Kafka, and anything that acts on an alarm:
+Reading from Kafka, and anything that acts on an alarm:
 checking limits, raising, or acknowledging in the plant.

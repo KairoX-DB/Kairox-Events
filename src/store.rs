@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Width of a slot in microseconds (10 minutes).
 pub const SLOT: i64 = 600_000_000;
@@ -187,7 +187,7 @@ pub(crate) fn sources(e: &Event) -> Vec<String> {
     source.into_iter().chain(partition_of(&e.body)).collect()
 }
 
-type Rows = BTreeMap<Partition, BTreeMap<(i64, String), Event>>;
+type Rows = BTreeMap<Partition, BTreeMap<(i64, String), Arc<Event>>>;
 
 #[derive(Default)]
 pub struct Memory {
@@ -196,18 +196,67 @@ pub struct Memory {
     alarms: Mutex<BTreeMap<(String, String, String), Current>>,
 }
 
-#[async_trait]
-impl Store for Memory {
-    async fn write(&self, events: Vec<Event>) -> Result<()> {
-        self.write_alarms(&events).await?;
+impl Memory {
+    pub(crate) fn insert(&self, events: &[Event]) {
+        self.apply(events);
         let mut rows = self.rows.lock().unwrap();
         let mut streams = self.streams.lock().unwrap();
         for e in events {
             streams.entry(e.stream.clone()).or_default();
-            for p in partitions(&e) {
-                rows.entry(p).or_default().entry((e.time, e.id.clone())).or_insert_with(|| e.clone());
+            let shared = Arc::new(e.clone());
+            for p in partitions(e) {
+                rows.entry(p).or_default().entry((e.time, e.id.clone())).or_insert_with(|| shared.clone());
             }
         }
+    }
+
+    /// Drop these events. Streams and the state of alarms stay.
+    pub(crate) fn remove(&self, events: &[Event]) {
+        let mut rows = self.rows.lock().unwrap();
+        for e in events {
+            for p in partitions(e) {
+                if let Some(r) = rows.get_mut(&p) {
+                    r.remove(&(e.time, e.id.clone()));
+                    if r.is_empty() {
+                        rows.remove(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.rows.lock().unwrap().clear();
+        self.streams.lock().unwrap().clear();
+        self.alarms.lock().unwrap().clear();
+    }
+
+    pub(crate) fn rows(&self, p: &Partition, from: i64, to: i64, newest_first: bool) -> Vec<Event> {
+        let rows = self.rows.lock().unwrap();
+        let Some(r) = rows.get(p).filter(|_| from <= to) else { return vec![] };
+        let mut v: Vec<Event> =
+            r.range((from, String::new())..).take_while(|(k, _)| k.0 <= to).map(|(_, e)| Event::clone(e)).collect();
+        if newest_first {
+            v.reverse();
+        }
+        v
+    }
+
+    fn apply(&self, steps: &[Event]) {
+        let mut all = self.alarms.lock().unwrap();
+        for e in steps {
+            let Some(a) = &e.body.alarm else { continue };
+            let c = all.entry((e.stream.clone(), a.alarm.clone(), a.branch.clone())).or_default();
+            (c.alarm, c.branch) = (a.alarm.clone(), a.branch.clone());
+            c.apply(e);
+        }
+    }
+}
+
+#[async_trait]
+impl Store for Memory {
+    async fn write(&self, events: Vec<Event>) -> Result<()> {
+        self.insert(&events);
         Ok(())
     }
 
@@ -223,19 +272,7 @@ impl Store for Memory {
     }
 
     async fn read(&self, p: &Partition, from: i64, to: i64, newest_first: bool) -> Result<Events> {
-        let rows = self.rows.lock().unwrap();
-        let mut v: Vec<Result<Event>> = rows
-            .get(p)
-            .into_iter()
-            .flat_map(|r| r.values())
-            .filter(|e| (from..=to).contains(&e.time))
-            .cloned()
-            .map(Ok)
-            .collect();
-        if newest_first {
-            v.reverse();
-        }
-        Ok(Box::pin(futures::stream::iter(v)))
+        Ok(Box::pin(futures::stream::iter(self.rows(p, from, to, newest_first).into_iter().map(Ok))))
     }
 
     async fn streams(&self) -> Result<Vec<Stream>> {
@@ -270,13 +307,7 @@ impl Store for Memory {
     }
 
     async fn write_alarms(&self, steps: &[Event]) -> Result<()> {
-        let mut all = self.alarms.lock().unwrap();
-        for e in steps {
-            let Some(a) = &e.body.alarm else { continue };
-            let c = all.entry((e.stream.clone(), a.alarm.clone(), a.branch.clone())).or_default();
-            (c.alarm, c.branch) = (a.alarm.clone(), a.branch.clone());
-            c.apply(e);
-        }
+        self.apply(steps);
         Ok(())
     }
 

@@ -13,6 +13,7 @@
 
 use crate::event::{Body, Event};
 use crate::store::{Error, Result, Store};
+use crate::tail::{Tail, View};
 use kairox_wal::{Wal, WalConfig};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -28,7 +29,9 @@ const CHUNK: usize = 2 << 20;
 /// (`commitlog_sync_period`, 10 seconds unless changed).
 pub const HOLD: Duration = Duration::from_secs(30);
 /// How long a sender waits for Cassandra before it is told "waiting".
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(3);
+/// Memory for waiting events that searches look through, in bytes.
+pub const SEARCH_BYTES: usize = 256 << 20;
 /// Times a missing event is written again. One that is still missing is
 /// hidden by a delete of its day (see [`crate::retention`]).
 const TRIES: u32 = 5;
@@ -53,6 +56,9 @@ pub struct Saver {
     wal: Wal,
     /// Events Cassandra has not taken yet.
     waiting: AtomicU64,
+    /// The same events, for searches.
+    tail: Arc<Tail>,
+    max_bytes: u64,
     progress: watch::Sender<Progress>,
     /// Records up to here were written at this time, to be checked.
     to_check: Mutex<VecDeque<(u64, Instant)>>,
@@ -88,17 +94,19 @@ fn events(records: &[(u64, Vec<u8>)]) -> Vec<(u32, Vec<Event>)> {
 impl Saver {
     /// Open the log in `dir` and start moving it into `store`.
     pub fn start(store: Arc<dyn Store>, dir: &Path, max_bytes: u64) -> std::io::Result<Arc<Saver>> {
-        Self::start_with(store, dir, max_bytes, HOLD)
+        Self::start_with(store, dir, max_bytes, SEARCH_BYTES, HOLD)
     }
 
-    /// [`Saver::start`] with another [`HOLD`], for tests.
+    /// [`Saver::start`] with other memory for searches and another [`HOLD`].
     pub fn start_with(
         store: Arc<dyn Store>,
         dir: &Path,
         max_bytes: u64,
+        search_bytes: usize,
         hold: Duration,
     ) -> std::io::Result<Arc<Saver>> {
         let wal = Wal::open(WalConfig { max_bytes, segment_bytes: 16 << 20, ..WalConfig::new(dir) })?;
+        let tail = Arc::new(Tail::new(search_bytes));
         let mut waiting = 0;
         let mut r = wal.reader(wal.acked() + 1);
         loop {
@@ -106,11 +114,19 @@ impl Saver {
             if records.is_empty() {
                 break;
             }
-            waiting += events(&records).iter().map(|(_, e)| e.len() as u64).sum::<u64>();
+            for r in records {
+                let lsn = r.0;
+                for (_, e) in events(&[r]) {
+                    waiting += e.len() as u64;
+                    tail.add(lsn, e);
+                }
+            }
         }
         let s = Arc::new(Saver {
             store,
             waiting: AtomicU64::new(waiting),
+            tail,
+            max_bytes,
             progress: watch::channel(Progress { written: wal.acked(), down: false }).0,
             to_check: Default::default(),
             hold,
@@ -126,24 +142,73 @@ impl Saver {
         self.waiting.load(SeqCst)
     }
 
+    /// Of those, the events a search does not find: they no longer fit in
+    /// the memory for it.
+    pub fn left_out(&self) -> u64 {
+        self.tail.left_out()
+    }
+
+    /// Everything saved, for reading.
+    pub fn view(&self) -> View {
+        self.view_of(self.store.clone())
+    }
+
+    /// `store`, and what waits here.
+    pub fn view_of(&self, store: Arc<dyn Store>) -> View {
+        View::new(store, self.tail.clone())
+    }
+
+    /// Only the events Cassandra does not have yet.
+    pub fn waiting_only(&self) -> View {
+        View::waiting_only(self.tail.clone())
+    }
+
+    /// Cassandra failed the last time it was asked to save something.
+    pub fn down(&self) -> bool {
+        self.progress.borrow().down
+    }
+
+    /// Is there room for copies of another server's events? Half the log
+    /// stays free for this server's own.
+    pub fn takes_copies(&self) -> bool {
+        self.wal.bytes() < self.max_bytes / 2
+    }
+
     /// Every event is in Cassandra and was seen there after [`HOLD`].
     pub fn all_checked(&self) -> bool {
         self.wal.acked() >= self.wal.head()
     }
 
-    pub async fn save(&self, events: Vec<Event>) -> Result<Saved> {
+    /// Put events in the log, where the write loop finds them.
+    async fn log(&self, tries: u32, events: Vec<Event>) -> std::io::Result<u64> {
         let n = events.len() as u64;
         self.waiting.fetch_add(n, SeqCst);
-        let lsn = self.wal.append(encode(0, &events)).await.map_err(|e| {
-            self.waiting.fetch_sub(n, SeqCst);
-            Error::Unavailable(format!("the log on this server's disk did not take the events: {e}"))
-        })?;
+        match self.wal.append(encode(tries, &events)).await {
+            Ok(lsn) => {
+                self.tail.add(lsn, events);
+                Ok(lsn)
+            }
+            Err(e) => {
+                self.waiting.fetch_sub(n, SeqCst);
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn save(&self, events: Vec<Event>) -> Result<Saved> {
+        let lsn = self.keep(events).await?;
         let mut p = self.progress.subscribe();
         let done = p.wait_for(|p| p.down || p.written >= lsn);
         Ok(match tokio::time::timeout(PATIENCE, done).await {
             Ok(Ok(p)) if p.written >= lsn => Saved::Stored,
             _ => Saved::Waiting,
         })
+    }
+
+    /// Write events to the log on this disk, without waiting for the store.
+    pub async fn keep(&self, events: Vec<Event>) -> Result<u64> {
+        let r = self.log(0, events).await;
+        r.map_err(|e| Error::Unavailable(format!("the log on this server's disk did not take the events: {e}")))
     }
 
     fn to_check(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, Instant)>> {
@@ -183,6 +248,7 @@ impl Saver {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
+            self.tail.written(last);
             self.to_check().push_back((last, Instant::now()));
             let before = self.progress.borrow().written;
             // A short read means that the backlog is gone. Comparing with
@@ -252,11 +318,7 @@ impl Saver {
                 }
                 tracing::warn!(events = n, "Cassandra lost events it had confirmed, writing them again");
                 self.store.forget();
-                self.waiting.fetch_add(n, SeqCst);
-                if let Err(e) = self.wal.append(encode(tries + 1, &missing)).await {
-                    self.waiting.fetch_sub(n, SeqCst);
-                    return Err(io(e));
-                }
+                self.log(tries + 1, missing).await.map_err(io)?;
             }
             {
                 let mut q = self.to_check();

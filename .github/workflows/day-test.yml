@@ -1,0 +1,43 @@
+# 24 hours of 130 events per second with searches running (scripts/day-test.py).
+# GitHub ends a job after 6 hours, so it runs in 5 parts, one after the other.
+# Each goes on with the Cassandra data and the add-on's log of the one before;
+# between two parts both are stopped for some minutes.
+#
+# To repeat it, fork this repository and start "Full-day test" under Actions.
+name: Full-day test
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Hours per part (5 parts)
+        default: "4.8"
+  # On a branch, before the button above exists: when this file changes.
+  push:
+    branches: ["claude/**"]
+    paths: [.github/workflows/day-test.yml]
+permissions:
+  contents: read
+concurrency:
+  group: day-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  part1:
+    uses: ./.github/workflows/day-test-part.yml
+    with: { part: 1, hours: "${{ inputs.hours || '4.8' }}" }
+  part2:
+    needs: part1
+    uses: ./.github/workflows/day-test-part.yml
+    with: { part: 2, hours: "${{ inputs.hours || '4.8' }}" }
+  part3:
+    needs: part2
+    uses: ./.github/workflows/day-test-part.yml
+    with: { part: 3, hours: "${{ inputs.hours || '4.8' }}" }
+  part4:
+    needs: part3
+    uses: ./.github/workflows/day-test-part.yml
+    with: { part: 4, hours: "${{ inputs.hours || '4.8' }}" }
+  part5:
+    needs: part4
+    uses: ./.github/workflows/day-test-part.yml
+    with: { part: 5, hours: "${{ inputs.hours || '4.8' }}", last: true }

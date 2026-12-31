@@ -1,5 +1,5 @@
 use kairox_events::api::{App, router};
-use kairox_events::buffer::Saver;
+use kairox_events::buffer::{HOLD, Saver};
 use kairox_events::cassandra::{Cassandra, Config};
 use kairox_events::store::Store;
 use kairox_events::{event, retention};
@@ -68,7 +68,8 @@ async fn main() -> Result<(), Failure> {
     })?);
     let data = PathBuf::from(var("DATA").unwrap_or_else(|| "/data".into()));
     let max_mb: u64 = var("BUFFER_MB").map_or(Ok(2048), |v| v.parse()).map_err(|e| format!("BUFFER_MB: {e}"))?;
-    let saver = Saver::start(store.clone(), &data.join("buffer"), max_mb << 20)?;
+    let search_mb: usize = var("SEARCH_MB").map_or(Ok(256), |v| v.parse()).map_err(|e| format!("SEARCH_MB: {e}"))?;
+    let saver = Saver::start_with(store.clone(), &data.join("buffer"), max_mb << 20, search_mb << 20, HOLD)?;
 
     let kept = store.clone();
     tokio::spawn(async move {

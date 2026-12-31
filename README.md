@@ -42,6 +42,7 @@ Environment variables. Those marked * can also be read from a file, with
 | `KAIROX_EVENTS_DATACENTER` | | Cassandra datacenter to prefer |
 | `KAIROX_EVENTS_CASSANDRA_USER`, `KAIROX_EVENTS_CASSANDRA_PASSWORD` * | | |
 | `KAIROX_EVENTS_DATA` | `/data` | Holds the log of new events |
+| `KAIROX_EVENTS_SEARCH_MB` | `256` | Most memory for finding events that wait for Cassandra |
 | `KAIROX_EVENTS_BUFFER_MB` | `2048` | Most disk space for that log. It holds the last 30 to 40 seconds of events, and more while Cassandra is down |
 
 Encrypted connections to Cassandra are not supported yet.
@@ -58,7 +59,14 @@ KAIROX_EVENTS_TEST_CASSANDRA=127.0.0.1:9042 cargo test
 cargo build
 scripts/kill-test.py target/debug/kairox-events cassandra
 scripts/confirmed-loss-test.py target/debug/kairox-events cassandra
+# two KairoX servers, one loses its disk; needs a built KairoX as well
+scripts/lost-disk-test.py ../KairoX/target/debug/kairox target/debug/kairox-events cassandra
+# 130 events per second for an hour, with searches running
+scripts/day-test.py target/release/kairox-events cassandra /tmp/day 1 last
 ```
+
+The full 24 hours run on GitHub: **Actions**, **Full-day test**, also in a fork
+of this repository. It takes a bit more than a day, in 5 parts.
 
 ## Releases
 

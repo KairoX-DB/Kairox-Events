@@ -1,0 +1,58 @@
+name: Part of the full-day test
+on:
+  workflow_call:
+    inputs:
+      part: { type: number, required: true }
+      hours: { type: string, required: true }
+      last: { type: boolean, default: false }
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: Part ${{ inputs.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: day-test }
+      - run: cargo build --release --locked
+      - name: Take over the data of the part before
+        if: inputs.part > 1
+        uses: actions/download-artifact@v8
+        with: { name: data-of-last-part, path: carried }
+      - name: Start Cassandra
+        run: |
+          mkdir -p state cassandra
+          if [ -f carried/data.tar.zst ]; then sudo tar -I zstd -xpf carried/data.tar.zst && rm -r carried; fi
+          docker run -d --name cassandra -p 127.0.0.1:9042:9042 -v "$PWD/cassandra:/var/lib/cassandra" \
+            -e MAX_HEAP_SIZE=2G -e HEAP_NEWSIZE=400M cassandra:5.0
+          timeout 300 sh -c 'until docker exec cassandra cqlsh -e "SELECT key FROM system.local" >/dev/null 2>&1; do sleep 2; done'
+          { nproc; free -h; df -h .; docker exec cassandra nodetool version; } | tee "state/machine-${{ inputs.part }}.txt"
+      - name: Push events and search
+        env: { HOURS: "${{ inputs.hours }}" }
+        run: python3 -u scripts/day-test.py target/release/kairox-events cassandra state "$HOURS" ${{ inputs.last && 'last' || '' }}
+      - name: Stop Cassandra and pack its data
+        if: "!inputs.last"
+        run: |
+          docker exec cassandra nodetool drain
+          docker stop -t 120 cassandra
+          sudo tar -I 'zstd -1 -T0' -cpf data.tar.zst cassandra state
+          sudo chown "$USER" data.tar.zst
+          ls -lh data.tar.zst
+      - name: What went wrong
+        if: failure()
+        run: docker logs --tail 100 cassandra; tail -50 state/*.log
+      - uses: actions/upload-artifact@v4
+        if: "!inputs.last"
+        with: { name: data-of-last-part, path: data.tar.zst, overwrite: true, retention-days: 2, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ inputs.part }}
+          path: |
+            state/*.json
+            state/*.txt
+            state/*.log

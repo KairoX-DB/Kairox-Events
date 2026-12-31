@@ -24,20 +24,20 @@ concurrency:
 jobs:
   part1:
     uses: ./.github/workflows/day-test-part.yml
-    with: { part: 1, hours: "${{ inputs.hours || '0.05' }}" }
+    with: { part: 1, hours: "${{ inputs.hours || '4.8' }}" }
   part2:
     needs: part1
     uses: ./.github/workflows/day-test-part.yml
-    with: { part: 2, hours: "${{ inputs.hours || '0.05' }}" }
+    with: { part: 2, hours: "${{ inputs.hours || '4.8' }}" }
   part3:
     needs: part2
     uses: ./.github/workflows/day-test-part.yml
-    with: { part: 3, hours: "${{ inputs.hours || '0.05' }}" }
+    with: { part: 3, hours: "${{ inputs.hours || '4.8' }}" }
   part4:
     needs: part3
     uses: ./.github/workflows/day-test-part.yml
-    with: { part: 4, hours: "${{ inputs.hours || '0.05' }}" }
+    with: { part: 4, hours: "${{ inputs.hours || '4.8' }}" }
   part5:
     needs: part4
     uses: ./.github/workflows/day-test-part.yml
-    with: { part: 5, hours: "${{ inputs.hours || '0.05' }}", last: true }
+    with: { part: 5, hours: "${{ inputs.hours || '4.8' }}", last: true }

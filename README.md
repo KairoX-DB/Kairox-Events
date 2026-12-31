@@ -42,6 +42,7 @@ Environment variables. Those marked * can also be read from a file, with
 | `KAIROX_EVENTS_DATACENTER` | | Cassandra datacenter to prefer |
 | `KAIROX_EVENTS_CASSANDRA_USER`, `KAIROX_EVENTS_CASSANDRA_PASSWORD` * | | |
 | `KAIROX_EVENTS_DATA` | `/data` | Holds the log of new events |
+| `KAIROX_EVENTS_SEARCH_MB` | `256` | Most memory for finding events that wait for Cassandra |
 | `KAIROX_EVENTS_BUFFER_MB` | `2048` | Most disk space for that log. It holds the last 30 to 40 seconds of events, and more while Cassandra is down |
 
 Encrypted connections to Cassandra are not supported yet.

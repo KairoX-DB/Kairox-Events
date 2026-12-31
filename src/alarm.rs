@@ -94,6 +94,27 @@ pub struct Step {
     pub state: Map<String, Value>,
 }
 
+impl Step {
+    /// Check a step that comes from a file.
+    pub(crate) fn check(&self) -> std::result::Result<(), String> {
+        let texts = [&self.alarm, &self.branch, &self.id, &self.name, &self.unit];
+        texts.iter().try_for_each(|t| field("alarm", Some(t.to_string())).map(drop))?;
+        if self.alarm.is_empty() {
+            return Err("alarm is empty".into());
+        }
+        let wrong = |(k, v): &(&String, &Value)| match k.as_str() {
+            k if FLAGS.contains(&k) || k == "lost" => !(v.is_boolean() || v.is_null()),
+            "active_since" | "acknowledged_at" => !(v.is_i64() || v.is_null()),
+            "acknowledged_by" => !(v.is_string() || v.is_null()),
+            _ => true,
+        };
+        match self.state.iter().find(wrong) {
+            Some((k, v)) => Err(format!("the alarm's state can't hold {k} = {v}")),
+            None => Ok(()),
+        }
+    }
+}
+
 /// An alarm step in a request.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -21,10 +21,22 @@ fn server() -> Server {
 
 impl Server {
     async fn call(&self, method: &str, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
+        self.call_with(method, path, token, body, ("x-none", "")).await
+    }
+
+    async fn call_with(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Value,
+        header: (&str, &str),
+    ) -> (StatusCode, Value) {
         let r = Request::builder()
             .method(method)
             .uri(path)
             .header("authorization", format!("Bearer {token}"))
+            .header(header.0, header.1)
             .body(Body::from(body.to_string()))
             .unwrap();
         let r = self.0.clone().oneshot(r).await.unwrap();
@@ -120,4 +132,42 @@ async fn alarms_end_to_end() {
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert!(v["errors"][0].as_str().unwrap().starts_with("alarms[0]: "), "{v}");
     assert_eq!(s.call("POST", "/alarms/active", "wrong", json!({})).await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// A copy is saved as the first server received it, and an export read back
+/// changes nothing.
+#[tokio::test]
+async fn copies_and_files() {
+    let (a, b) = (server(), server());
+    let t = "2026-12-29T08:30:00Z";
+    let batch = json!({"stream": "s", "events": [{"time": t, "message": "m"}, {"time": t, "message": "n"}]});
+    let received = ("x-kairox-received", "1798533000500000");
+    assert_eq!(a.call_with("POST", "/events", TOKEN, batch.clone(), received).await.0, StatusCode::OK);
+    assert_eq!(
+        a.call_with("POST", "/events", TOKEN, batch, ("x-kairox-received", "x")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let steps = json!({"stream": "s", "alarms": [{"alarm": "A", "time": t, "action": "raised", "severity": 7}]});
+    a.call("POST", "/alarms", TOKEN, steps).await;
+    let q = json!({"filter": {"streams": ["s"], "from": t, "to": t}, "limit": 2});
+    let (code, p) = a.call("POST", "/events/export", TOKEN, q.clone()).await;
+    assert_eq!((code, p["rows"].as_array().unwrap().len()), (StatusCode::OK, 2));
+    let mut rest = q.clone();
+    rest["after"] = p["next"].clone();
+    let (_, p2) = a.call("POST", "/events/export", TOKEN, rest).await;
+    let mut rows = [p["rows"].as_array().unwrap().clone(), p2["rows"].as_array().unwrap().clone()].concat();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().any(|r| r["received"] == "2026-12-29T08:30:00.500001Z"), "{rows:?}");
+
+    rows.push(json!({"name": "m"}));
+    let (_, r) = b.call("POST", "/events/import", TOKEN, json!({"rows": rows, "dry_run": true})).await;
+    assert_eq!((&r["saved"], &r["rejected"][0]["row"]), (&json!(3), &json!(3)), "{r}");
+    assert_eq!(b.call("GET", "/events/streams", TOKEN, Value::Null).await.1, json!({"streams": []}));
+    for _ in 0..2 {
+        assert_eq!(b.call("POST", "/events/import", TOKEN, json!({"rows": rows})).await.0, StatusCode::OK);
+    }
+    for path in ["/events/export", "/events/query", "/alarms/active"] {
+        let q = if path == "/alarms/active" { json!({"filter": {"streams": ["s"]}}) } else { q.clone() };
+        assert_eq!(a.call("POST", path, TOKEN, q.clone()).await, b.call("POST", path, TOKEN, q).await, "{path}");
+    }
 }

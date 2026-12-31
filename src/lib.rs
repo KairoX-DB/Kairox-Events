@@ -14,3 +14,4 @@ pub mod event;
 pub mod query;
 pub mod retention;
 pub mod store;
+pub mod tail;

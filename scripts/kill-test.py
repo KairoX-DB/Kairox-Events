@@ -79,17 +79,31 @@ def alarm_steps(n):
 sent = {}  # alarm -> its steps
 
 
+def find_waiting(when):
+    """While Cassandra is away, a search finds every event told "waiting"."""
+    want = {i for i, (code, _) in list(told.items()) if code == 202}
+    q = {"filter": {"streams": [STREAM], "from": int((t0 - 60) * 1e6)}, "limit": 10000, "partial": True}
+    code, p = call("POST", "/events/query", q)
+    lost = want - {e["id"] for e in p.get("events", [])}
+    found.append((when, len(want), len(lost), code == 200 and p["partial"]))
+
+
+found = []
+
+
 def chaos():
     global proc
     time.sleep(10)
     marks.append(("Cassandra killed", time.time() - t0))
     subprocess.run(["docker", "kill", CASS], check=True, capture_output=True)
-    time.sleep(8)
+    time.sleep(15)
+    find_waiting("Cassandra away")
     marks.append(("add-on killed", time.time() - t0))
     proc.send_signal(signal.SIGKILL)
     proc.wait()
     proc = start()
     time.sleep(4)
+    find_waiting("add-on started again, Cassandra still away")
     marks.append(("Cassandra started", time.time() - t0))
     subprocess.run(["docker", "start", CASS], check=True, capture_output=True)
 
@@ -109,6 +123,11 @@ while n < RATE * SECONDS:
     push("/alarms", {"stream": STREAM + "-alarms", "alarms": alarm_steps(n)})
     n += BATCH
 th.join()
+
+for when, n, lost, partial in found:
+    print(f"{when}: {n} events waiting, {lost} of them not found by a search")
+if len(found) < 2 or any(lost or not n or not partial for _, n, lost, partial in found):
+    sys.exit("FAILED: " + str(found))
 
 # "waiting" is 0 once Cassandra has taken everything, "all_checked" once every
 # event was seen in Cassandra after its commit log must be on disk.

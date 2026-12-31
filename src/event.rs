@@ -214,6 +214,44 @@ impl Event {
     }
 }
 
+/// A row of an export file. Reading one back gives the same event, so
+/// importing a file twice, or where it came from, changes nothing.
+pub fn to_row(e: &Event) -> Value {
+    let mut v = serde_json::to_value(&e.body).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("stream".into(), e.stream.clone().into());
+        o.insert("time".into(), time_text(e.time).into());
+        o.insert("id".into(), e.id.clone().into());
+        o.insert("received".into(), time_text(e.body.received).into());
+    }
+    v
+}
+
+/// A row written by [`to_row`], or an event or alarm step as senders push
+/// it. `now`: when it was received, unless the row says.
+pub fn from_row(v: Value, now: i64) -> Result<Event, String> {
+    let Value::Object(mut o) = v else { return Err("not an event".into()) };
+    let text = |e: serde_json::Error| e.to_string();
+    if o.get("alarm").is_some_and(Value::is_string) {
+        return serde_json::from_value::<crate::alarm::NewAlarm>(Value::Object(o)).map_err(text)?.check(None, now);
+    }
+    let received = match o.remove("received") {
+        Some(t) => serde_json::from_value::<Time>(t).map_err(|_| "received must be a time")?.micros()?.min(now),
+        None => now,
+    };
+    let step = o.remove("alarm").map(serde_json::from_value::<crate::alarm::Step>).transpose().map_err(text)?;
+    if step.is_some() && !o.contains_key("id") {
+        return Err("id is missing".into());
+    }
+    let mut e = serde_json::from_value::<NewEvent>(Value::Object(o)).map_err(text)?.check(None, received)?;
+    if let Some(s) = &step {
+        s.check()?;
+    }
+    e.body.alarm = step;
+    e.check_size()?;
+    Ok(e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +290,24 @@ mod tests {
         let e = |m: &str| check(json!({"time": "2026-12-29T08:30:00Z", "source": "P1", "message": m})).unwrap();
         assert_eq!(e("on").id, e("on").id);
         assert_ne!(e("on").id, e("off").id);
+    }
+
+    #[test]
+    fn a_row_reads_back() {
+        let t = "2026-12-29T08:30:00.125001Z";
+        let now = 1_798_533_000_125_009;
+        let alarm = json!({"stream": "s", "alarm": "A", "time": t, "action": "raised", "severity": 9, "limit": 4.5,
+            "source": "P1", "comment": "c", "attributes": {"a": [1]}});
+        let step = from_row(alarm, now).unwrap();
+        for e in [step, check(json!({"time": t, "message": "é", "value": 1.5})).unwrap()] {
+            let e = Event { body: Body { received: now, ..e.body }, ..e };
+            assert_eq!(from_row(to_row(&e), now + 5).unwrap(), e);
+        }
+        let row = |alarm: Value| from_row(json!({"stream": "s", "time": t, "id": "x", "alarm": alarm}), now);
+        assert!(row(json!({"alarm": "A", "state": {"active": true}})).is_ok());
+        assert!(row(json!({"alarm": "A", "state": {"active": "yes"}})).is_err());
+        assert!(row(json!({"alarm": "", "state": {}})).is_err());
+        assert!(from_row(json!({"name": "m", "datapoints": []}), now).is_err());
     }
 
     #[test]

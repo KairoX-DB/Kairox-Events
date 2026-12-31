@@ -77,6 +77,7 @@ backend = "cassandra"
 [storage.cassandra]
 contact_points = ["127.0.0.1:9042"]
 keyspace = "{KS}"
+write_datacenter = "datacenter1"
 security_keyspace = "{KS}_security"
 [cluster]
 enabled = true

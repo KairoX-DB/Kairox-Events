@@ -92,3 +92,32 @@ async fn refuses_strangers_and_nonsense() {
     let (code, v) = s.call("PUT", "/events/streams/s", TOKEN, json!({"retention_days": 30})).await;
     assert_eq!((code, v["retention_days"].clone()), (StatusCode::OK, json!(30)));
 }
+
+#[tokio::test]
+async fn alarms_end_to_end() {
+    let s = server();
+    let t = "2026-12-29T08:30:00Z";
+    let raised = json!({"alarm": "TIC101.HighHigh", "time": t, "id": "7", "action": "raised", "limit": 400});
+    let batch = json!({"stream": "boiler01", "alarms": [raised, {"alarm": "x", "time": t, "action": "raised"}]});
+    for _ in 0..2 {
+        assert_eq!(s.call("POST", "/alarms", TOKEN, batch.clone()).await, (StatusCode::OK, json!({"saved": 2})));
+    }
+    let (code, v) =
+        s.call("POST", "/alarms/active", TOKEN, json!({"filter": {"streams": ["boiler01"]}, "limit": 1})).await;
+    assert_eq!((code, &v["total"], v["alarms"].as_array().unwrap().len()), (StatusCode::OK, &json!(2), 1));
+    let q = json!({"stream": "boiler01", "alarm": "TIC101.HighHigh", "from": t, "to": t});
+    let (_, v) = s.call("POST", "/alarms/history", TOKEN, q).await;
+    assert_eq!(
+        (&v["steps"][0]["id"], &v["steps"][0]["limit"], &v["complete"]),
+        (&json!("7"), &json!(400), &json!(true))
+    );
+    assert_eq!(v["steps"].as_array().unwrap().len(), 1, "sent twice, saved once");
+    assert_eq!(v["occurrences"][0]["raised"], "2026-12-29T08:30:00.000000Z");
+    let q = json!({"filter": {"streams": ["boiler01"], "from": t, "to": t}});
+    assert_eq!(s.call("POST", "/alarms/query", TOKEN, q).await.1["alarms"].as_array().unwrap().len(), 2);
+    let (code, v) =
+        s.call("POST", "/alarms", TOKEN, json!({"stream": "s", "alarms": [{"alarm": "a", "time": t}]})).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(v["errors"][0].as_str().unwrap().starts_with("alarms[0]: "), "{v}");
+    assert_eq!(s.call("POST", "/alarms/active", "wrong", json!({})).await.0, StatusCode::UNAUTHORIZED);
+}

@@ -7,12 +7,19 @@
 //! | `POST /events/count`       | count, in total or per time step and group |
 //! | `GET  /events/streams`     | streams and how long they are kept |
 //! | `PUT  /events/streams/{s}` | `{"retention_days": 365}`, or `null` for ever |
+//! | `POST /alarms`             | save steps of alarms, like events |
+//! | `POST /alarms/active`      | the alarms that are open now |
+//! | `POST /alarms/query`       | search the steps, a page at a time |
+//! | `POST /alarms/history`     | one alarm: its steps, how long, who |
+//! | `POST /alarms/rebuild`     | work out the present state from the steps again |
 //! | `GET  /status`             | version, Cassandra, events waiting on disk |
 //! | `GET  /health`             | 200 while the process answers (no token) |
 
+use crate::alarm::{NewAlarm, step_json};
+use crate::alarms;
 use crate::buffer::{Saved, Saver};
-use crate::event::{NewEvent, check_stream, now_micros};
-use crate::query::{self, QueryError};
+use crate::event::{Event, NewEvent, check_stream, now_micros};
+use crate::query::{self, Query, QueryError};
 use crate::store::{Error, Store};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -45,6 +52,11 @@ pub fn router(app: App) -> Router {
         .route("/events/count", post(count))
         .route("/events/streams", get(streams))
         .route("/events/streams/{stream}", put(set_stream))
+        .route("/alarms", post(save_alarms))
+        .route("/alarms/active", post(active))
+        .route("/alarms/query", post(search_alarms))
+        .route("/alarms/history", post(history))
+        .route("/alarms/rebuild", post(rebuild))
         .route("/status", get(status))
         .layer(axum::middleware::from_fn_with_state(app.clone(), check_token))
         .route("/health", get(|| async { "ok" }))
@@ -93,32 +105,49 @@ fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|e| invalid(format!("invalid request: {e}")))
 }
 
-async fn save(State(app): State<App>, body: Bytes) -> Response {
-    let (stream, list) = match parse::<Value>(&body) {
-        Ok(Value::Array(l)) => (None, l),
-        Ok(Value::Object(mut o)) => {
-            let stream = o.remove("stream");
-            let list = o.remove("events");
-            match (stream, list, o.keys().next()) {
-                (_, _, Some(k)) => return invalid(format!("unknown field '{k}' beside stream and events")),
-                (None, Some(Value::Array(l)), _) => (None, l),
-                (Some(Value::String(s)), Some(Value::Array(l)), _) => (Some(s), l),
-                _ => return invalid("send a list of events, or {\"stream\": \"name\", \"events\": [...]}"),
+/// The list in a request: itself, or under `name` beside a stream for all.
+fn list(body: &Bytes, name: &str) -> Result<(Option<String>, Vec<Value>), Response> {
+    let shape = || invalid(format!("send a list of {name}, or {{\"stream\": \"name\", \"{name}\": [...]}}"));
+    let (stream, list) = match parse::<Value>(body)? {
+        Value::Array(l) => (None, l),
+        Value::Object(mut o) => {
+            let (stream, list) = (o.remove("stream"), o.remove(name));
+            if let Some(k) = o.keys().next() {
+                return Err(invalid(format!("unknown field '{k}' beside stream and {name}")));
+            }
+            match (stream, list) {
+                (None, Some(Value::Array(l))) => (None, l),
+                (Some(Value::String(s)), Some(Value::Array(l))) => (Some(s), l),
+                _ => return Err(shape()),
             }
         }
-        Ok(_) => return invalid("send a list of events"),
-        Err(r) => return r,
+        _ => return Err(shape()),
     };
     if list.len() > MAX_EVENTS {
-        return errors(StatusCode::PAYLOAD_TOO_LARGE, vec![format!("at most {MAX_EVENTS} events in one request")]);
+        return Err(errors(StatusCode::PAYLOAD_TOO_LARGE, vec![format!("at most {MAX_EVENTS} {name} in one request")]));
     }
+    Ok((stream, list))
+}
+
+/// Save a list of events or alarm steps.
+async fn save_list<T: DeserializeOwned>(
+    app: &App,
+    body: &Bytes,
+    name: &str,
+    check: impl Fn(T, Option<&str>, i64) -> Result<Event, String>,
+) -> Response {
+    let (stream, list) = match list(body, name) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
     let received = now_micros();
     let (mut events, mut wrong) = (Vec::with_capacity(list.len()), vec![]);
     for (i, v) in list.into_iter().enumerate() {
-        let e = serde_json::from_value::<NewEvent>(v).map_err(|e| e.to_string());
-        match e.and_then(|e| e.check(stream.as_deref(), received)) {
+        let e = serde_json::from_value::<T>(v).map_err(|e| e.to_string());
+        // The later of two steps with the same time counts as received later.
+        match e.and_then(|e| check(e, stream.as_deref(), received + i as i64)) {
             Ok(e) => events.push(e),
-            Err(e) if wrong.len() < MAX_ERRORS => wrong.push(format!("events[{i}]: {e}")),
+            Err(e) if wrong.len() < MAX_ERRORS => wrong.push(format!("{name}[{i}]: {e}")),
             Err(_) => break,
         }
     }
@@ -133,6 +162,70 @@ async fn save(State(app): State<App>, body: Bytes) -> Response {
     match app.saver.save(events).await {
         Ok(Saved::Stored) => Json(json!({ "saved": n })).into_response(),
         Ok(Saved::Waiting) => (StatusCode::ACCEPTED, Json(json!({ "saved": n, "waiting": true }))).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn save(State(app): State<App>, body: Bytes) -> Response {
+    save_list(&app, &body, "events", NewEvent::check).await
+}
+
+async fn save_alarms(State(app): State<App>, body: Bytes) -> Response {
+    save_list(&app, &body, "alarms", NewAlarm::check).await
+}
+
+async fn active(State(app): State<App>, body: Bytes) -> Response {
+    let q = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    match alarms::active(app.store.as_ref(), q, now_micros()).await {
+        Ok(a) => Json(json!({ "alarms": a.alarms, "total": a.total, "waiting": app.saver.waiting() })).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn search_alarms(State(app): State<App>, body: Bytes) -> Response {
+    let mut q: Query = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    q.filter.alarm_steps = true;
+    match query::search(app.store.as_ref(), q, now_micros()).await {
+        Ok(p) => {
+            let steps: Vec<Value> = p.events.iter().map(step_json).collect();
+            Json(json!({ "alarms": steps, "next": p.next, "read": p.read, "waiting": app.saver.waiting() }))
+                .into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn history(State(app): State<App>, body: Bytes) -> Response {
+    let q = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    match alarms::history(app.store.as_ref(), q, now_micros()).await {
+        Ok(h) => {
+            let steps: Vec<Value> = h.steps.iter().map(step_json).collect();
+            let times: Vec<Value> = h.occurrences.iter().map(|o| o.json()).collect();
+            Json(
+                json!({ "occurrences": times, "steps": steps, "complete": h.complete, "waiting": app.saver.waiting() }),
+            )
+            .into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn rebuild(State(app): State<App>, body: Bytes) -> Response {
+    let q = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    match alarms::rebuild(app.store.as_ref(), q, now_micros()).await {
+        Ok((steps, next)) => Json(json!({ "steps": steps, "next": next })).into_response(),
         Err(e) => e.into_response(),
     }
 }

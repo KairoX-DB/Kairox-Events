@@ -10,7 +10,7 @@ const MIN_TIME: i64 = 315_532_800_000_000;
 /// 2200-01-01.
 const MAX_TIME: i64 = 7_258_118_400_000_000;
 /// Longest short field (id, source, category, ...), in bytes.
-const MAX_FIELD: usize = 512;
+pub(crate) const MAX_FIELD: usize = 512;
 const MAX_MESSAGE: usize = 32 * 1024;
 const MAX_ATTRIBUTES: usize = 100;
 /// Longest stored form of one event, in bytes.
@@ -38,6 +38,9 @@ pub struct Body {
     pub station: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, Value>,
+    /// Set when the event is a step of an alarm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm: Option<crate::alarm::Step>,
     /// When KairoX received it, microseconds since 1970.
     #[serde(default)]
     pub received: i64,
@@ -120,7 +123,7 @@ pub fn check_stream(s: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn field(name: &str, v: Option<String>) -> Result<String, String> {
+pub(crate) fn field(name: &str, v: Option<String>) -> Result<String, String> {
     let v = v.unwrap_or_default();
     if v.len() > MAX_FIELD || v.chars().any(char::is_control) {
         return Err(format!("{name} must be at most {MAX_FIELD} bytes without control characters"));
@@ -163,29 +166,35 @@ impl NewEvent {
             user: field("user", self.user)?,
             station: field("station", self.station)?,
             attributes,
+            alarm: None,
             received: 0,
         };
         let id = match field("id", self.id)? {
             // Named by its content, so sending it again still stores it once.
-            id if id.is_empty() => content_id(&body),
+            id if id.is_empty() => format!("auto:{}", hash(&body)),
             id => id,
         };
         body.received = received;
         let e = Event { stream, time, id, body };
-        if e.data().len() > MAX_EVENT {
-            return Err(format!("an event must be at most {MAX_EVENT} bytes"));
-        }
+        e.check_size()?;
         Ok(e)
     }
 }
 
-fn content_id(body: &Body) -> String {
+/// Names a content that was not received yet (`received` is 0).
+pub(crate) fn hash(body: &Body) -> String {
     let hash = Sha256::digest(serde_json::to_vec(body).unwrap_or_default());
-    let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    format!("auto:{hex}")
+    hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
 impl Event {
+    pub(crate) fn check_size(&self) -> Result<(), String> {
+        if self.data().len() > MAX_EVENT {
+            return Err(format!("an event must be at most {MAX_EVENT} bytes"));
+        }
+        Ok(())
+    }
+
     /// The stored text.
     pub fn data(&self) -> String {
         serde_json::to_string(&self.body).unwrap_or_default()

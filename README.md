@@ -7,8 +7,9 @@ You can search them, see which alarms are open, and how long each one lasted.
 It keeps what connectors push. It never checks limits, raises alarms or
 acknowledges them: that is the control system's job.
 
-> **No release yet.** KairoX can install the add-on once the first release of
-> it is published.
+**Install it from KairoX** (1.2.0 or later): open **Events**, then **Add-on**, and
+select **Install**. The [guide](https://kairox-db.github.io/KairoX/guides/events/)
+shows each step, also for a server without internet.
 
 ## How it fits in
 

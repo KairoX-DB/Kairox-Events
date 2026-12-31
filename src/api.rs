@@ -181,7 +181,13 @@ async fn save_list<T: DeserializeOwned>(
     if n == 0 {
         return Json(json!({ "saved": 0 })).into_response();
     }
-    match app.saver.save(events).await {
+    // The other server is waiting for a copy on a disk, no more. Trying the
+    // store first could take longer than it waits.
+    let done = match copy {
+        Some(_) => app.saver.keep(events).await.map(|_| Saved::Waiting),
+        None => app.saver.save(events).await,
+    };
+    match done {
         Ok(Saved::Stored) => Json(json!({ "saved": n })).into_response(),
         Ok(Saved::Waiting) => {
             let answer = Json(json!({ "saved": n, "waiting": true }));

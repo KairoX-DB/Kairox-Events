@@ -142,7 +142,7 @@ async fn copies_and_files() {
     let t = "2026-12-29T08:30:00Z";
     let batch = json!({"stream": "s", "events": [{"time": t, "message": "m"}, {"time": t, "message": "n"}]});
     let received = ("x-kairox-received", "1798533000500000");
-    assert_eq!(a.call_with("POST", "/events", TOKEN, batch.clone(), received).await.0, StatusCode::OK);
+    assert_eq!(a.call_with("POST", "/events", TOKEN, batch.clone(), received).await.0, StatusCode::ACCEPTED);
     assert_eq!(
         a.call_with("POST", "/events", TOKEN, batch, ("x-kairox-received", "x")).await.0,
         StatusCode::BAD_REQUEST

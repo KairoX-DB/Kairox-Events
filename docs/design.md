@@ -95,6 +95,12 @@ seconds. Don't raise it to more than 20.
 | The log is full | The sender gets 503 and has to keep the events |
 | **This server's disk, while Cassandra is down** | In a KairoX cluster another server has a copy and saves it. **On a single server the events that were waiting are lost** |
 
+If that Cassandra did not only stop answering but crashed, and it was the only
+one with the newest events, the copy does not cover the last moment before the
+crash: Cassandra had confirmed those events, so nobody made a copy, and only
+the first server's log still has them. They are lost if both fail at once.
+With two or more copies in Cassandra, another Cassandra server has them.
+
 ## The copy on another server
 
 When events have to wait, KairoX gives the same request to the add-on on

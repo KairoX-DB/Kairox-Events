@@ -29,7 +29,7 @@ const CHUNK: usize = 2 << 20;
 /// (`commitlog_sync_period`, 10 seconds unless changed).
 pub const HOLD: Duration = Duration::from_secs(30);
 /// How long a sender waits for Cassandra before it is told "waiting".
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(3);
 /// Memory for waiting events that searches look through, in bytes.
 pub const SEARCH_BYTES: usize = 256 << 20;
 /// Times a missing event is written again. One that is still missing is
@@ -196,16 +196,19 @@ impl Saver {
     }
 
     pub async fn save(&self, events: Vec<Event>) -> Result<Saved> {
-        let lsn = self
-            .log(0, events)
-            .await
-            .map_err(|e| Error::Unavailable(format!("the log on this server's disk did not take the events: {e}")))?;
+        let lsn = self.keep(events).await?;
         let mut p = self.progress.subscribe();
         let done = p.wait_for(|p| p.down || p.written >= lsn);
         Ok(match tokio::time::timeout(PATIENCE, done).await {
             Ok(Ok(p)) if p.written >= lsn => Saved::Stored,
             _ => Saved::Waiting,
         })
+    }
+
+    /// Write events to the log on this disk, without waiting for the store.
+    pub async fn keep(&self, events: Vec<Event>) -> Result<u64> {
+        let r = self.log(0, events).await;
+        r.map_err(|e| Error::Unavailable(format!("the log on this server's disk did not take the events: {e}")))
     }
 
     fn to_check(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, Instant)>> {

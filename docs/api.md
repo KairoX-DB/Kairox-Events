@@ -140,6 +140,7 @@ Importing the same rows twice, or where they came from, changes nothing.
 The answer 202 carries this header: when the events were received, in
 microseconds since 1970. KairoX sends the same request with the header to the
 add-on on another server, which then saves the events as the first one would.
+It answers 202 as soon as they are on its disk.
 That server refuses with 503 when its log is half full, so its own events
 always have room.
 

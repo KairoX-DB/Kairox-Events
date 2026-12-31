@@ -59,6 +59,10 @@ KAIROX_EVENTS_TEST_CASSANDRA=127.0.0.1:9042 cargo test
 cargo build
 scripts/kill-test.py target/debug/kairox-events cassandra
 scripts/confirmed-loss-test.py target/debug/kairox-events cassandra
+# two KairoX servers, one loses its disk; needs a built KairoX as well
+scripts/lost-disk-test.py ../KairoX/target/debug/kairox target/debug/kairox-events cassandra
+# 130 events per second for an hour, with searches running
+scripts/day-test.py target/release/kairox-events cassandra /tmp/day 1 last
 ```
 
 ## Releases

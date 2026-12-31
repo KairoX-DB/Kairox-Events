@@ -65,6 +65,9 @@ scripts/lost-disk-test.py ../KairoX/target/debug/kairox target/debug/kairox-even
 scripts/day-test.py target/release/kairox-events cassandra /tmp/day 1 last
 ```
 
+The full 24 hours run on GitHub: **Actions**, **Full-day test**, also in a fork
+of this repository. It takes a bit more than a day, in 5 parts.
+
 ## Releases
 
 Publishing a GitHub Release with a tag such as `v0.1.0` builds the container

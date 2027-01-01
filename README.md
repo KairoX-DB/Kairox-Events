@@ -62,12 +62,15 @@ scripts/kill-test.py target/debug/kairox-events cassandra
 scripts/confirmed-loss-test.py target/debug/kairox-events cassandra
 # two KairoX servers, one loses its disk; needs a built KairoX as well
 scripts/lost-disk-test.py ../KairoX/target/debug/kairox target/debug/kairox-events cassandra
+# move events and alarms to an empty KairoX with an export and an import
+scripts/export-import-test.py ../KairoX/target/debug/kairox target/debug/kairox-events cassandra
 # 130 events per second for an hour, with searches running
 scripts/day-test.py target/release/kairox-events cassandra /tmp/day 1 last
 ```
 
 The full 24 hours run on GitHub: **Actions**, **Full-day test**, also in a fork
 of this repository. It takes a bit more than a day, in 5 parts.
+[The results](https://kairox-db.github.io/KairoX/benchmarks/events-full-day/) are on the website.
 
 ## Releases
 
